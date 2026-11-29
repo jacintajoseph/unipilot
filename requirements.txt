@@ -1,0 +1,15 @@
+streamlit>=1.40.0
+streamlit-calendar>=1.5.0
+google-genai>=3.6.0
+sqlalchemy>=2.0.0
+pandas>=2.0.0
+numpy>=1.24.0
+plotly>=5.20.0
+pypdf>=5.0.0
+pillow>=10.0.0
+python-dateutil>=2.9.0
+python-dotenv>=1.0.0
+pydantic>=2.10.0
+icalendar>=6.0.0
+reportlab>=4.0.0
+pytest>=8.0.0

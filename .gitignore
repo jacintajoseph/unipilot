@@ -1,0 +1,51 @@
+# UniPilot .gitignore
+
+# Python & Virtual Environments
+.venv
+.venv/
+.venv*/
+venv/
+env/
+ENV/
+.Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+cached_wheels/
+
+# Tests & Type Caches
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Databases, Exports & Local Uploads
+data/*.db
+data/*.db*
+data/*.sqlite
+data/*.sqlite*
+data/exports/*
+data/uploads/*
+!data/.gitkeep
+!data/uploads/.gitkeep
+!data/exports/.gitkeep
+
+# Secrets & Environment Variables
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Logs, Backups & OS/IDE Temporary Files
+tmp/
+logs/
+*.log
+*.bak
+*.tmp
+*.swp
+*.swo
+.DS_Store
+.idea/
+.vscode/
