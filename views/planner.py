@@ -1,3 +1,4 @@
+import html
 import streamlit as st
 import datetime
 import json
@@ -8,20 +9,53 @@ from database.db import get_db_session
 from database.repositories import (
     get_courses, get_tasks, create_task, update_task, delete_task, get_settings,
     get_overdue_tasks, backup_tasks_state, undo_last_reschedule, create_note,
-    get_fixed_commitments, create_fixed_commitment, delete_fixed_commitment
+    get_fixed_commitments, create_fixed_commitment, delete_fixed_commitment,
+    get_profile
 )
 from database.models import DeletionHistory, RescheduleLog
 from core.scheduler import reschedule_overdue_tasks, shift_all_tasks_by_days
 from core.scheduling_engine import AdaptiveScheduler
 from core.ai_service import AIService
+from core.timezone_utils import format_ist, ist_today
+
+_CALENDAR_PILL_PALETTE = [
+    "#5B50C6",  # Indigo (e.g. Course 1)
+    "#2B8AC6",  # Cerulean Blue
+    "#2EA473",  # Sage Emerald
+    "#DE9A2E",  # Warm Amber
+    "#2F6E7E",  # Deep Teal
+    "#D44E82",  # Rose Berry
+    "#4A6FA5",  # Steel Blue
+    "#6B5B95",  # Soft Plum
+]
+
 
 def render_planner():
-    today = datetime.date.today()
-
-    st.markdown("## Study Planner & Calendar")
-    st.caption("Drag and drop tasks between days to rebalance your workload. Exam dates are fixed.")
+    today = ist_today()
 
     with get_db_session() as db:
+        profile = get_profile(db)
+        student_name = profile.name.strip() if (profile and profile.name) else "Student"
+        prog_label = profile.programme.strip() if (profile and getattr(profile, "programme", None)) else "student"
+        initial_char = html.escape(student_name[0].upper()) if student_name else "S"
+
+        st.markdown(
+            f"<div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;'>"
+            f"  <div>"
+            f"    <div style='font-size:26px; font-weight:800; color:#243447; letter-spacing:-0.5px; line-height:1.1;'>STUDY PLANNER & CALENDAR</div>"
+            f"    <div style='font-size:13px; color:#526B84; margin-top:3px; font-weight:500;'>Drag and drop tasks between days to rebalance your workload. Exam dates are fixed.</div>"
+            f"  </div>"
+            f"  <div style='display:flex; align-items:center; gap:10px;'>"
+            f"    <div style='text-align:right; line-height:1.2;'>"
+            f"      <div style='font-size:13px; font-weight:700; color:#243447;'>{html.escape(student_name)}</div>"
+            f"      <div style='font-size:11.5px; color:#526B84;'>{html.escape(prog_label)}</div>"
+            f"    </div>"
+            f"    <div style='width:38px; height:38px; border-radius:50%; background:#2B3E54; color:#FFFFFF; display:flex; align-items:center; justify-content:center; font-weight:800; font-size:15px;'>{initial_char}</div>"
+            f"  </div>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+
         courses = get_courses(db)
         settings = get_settings(db)
         tasks = get_tasks(db)
@@ -38,17 +72,22 @@ def render_planner():
         # ----------------- 1. UNDO LAST CHANGE NOTIFICATION -----------------
         if has_undo:
             if latest_del and (not latest_log or latest_del.created_at >= latest_log.timestamp):
-                desc = f"Multi-table deletion snapshot ({latest_del.created_at.strftime('%I:%M %p')})"
+                desc = f"Multi-table deletion snapshot ({format_ist(latest_del.created_at, fmt='%I:%M %p IST')})"
             else:
-                desc = f"{latest_log.description if latest_log else 'Last reschedule'} ({latest_log.timestamp.strftime('%I:%M %p')})"
-            u_col1, u_col2 = st.columns([4, 1])
-            with u_col1:
-                st.info(f"History available: **{desc}**")
-            with u_col2:
-                if st.button("Undo Change", key="btn_undo_resched", use_container_width=True):
-                    if undo_last_reschedule(db):
-                        st.toast("Restored previous planner records across all affected tables!")
-                        st.rerun()
+                desc = f"{latest_log.description if latest_log else 'Last reschedule'} ({format_ist(latest_log.timestamp, fmt='%I:%M %p IST') if latest_log else ''})"
+            with st.container(key="planner_history_pill"):
+                u_col1, u_col2 = st.columns([4.2, 1.1])
+                with u_col1:
+                    st.markdown(
+                        f"<div style='padding-top:6px; font-size:13.5px; font-weight:600; color:#243447;'>"
+                        f"History available: {html.escape(desc)}</div>",
+                        unsafe_allow_html=True,
+                    )
+                with u_col2:
+                    if st.button("Undo Change", key="btn_undo_resched", use_container_width=True):
+                        if undo_last_reschedule(db):
+                            st.toast("Restored previous planner records across all affected tables!")
+                            st.rerun()
 
         # ----------------- 2. OVERDUE RESCHEDULE BANNER -----------------
         if overdue_tasks and not st.session_state.get("dismiss_overdue_banner", False):
@@ -141,10 +180,14 @@ def render_planner():
         # ----------------- 4. ASSEMBLE CALENDAR EVENTS -----------------
         calendar_events: List[Dict[str, Any]] = []
 
-        # Add Tasks
+        # Add Tasks (with vibrant pill colors per course)
+        course_pill_map = {
+            c.id: _CALENDAR_PILL_PALETTE[idx % len(_CALENDAR_PILL_PALETTE)]
+            for idx, c in enumerate(sorted(courses, key=lambda x: x.id))
+        }
         for t in tasks:
             course_name = t.course.name if t.course else "General"
-            course_color = t.course.color if t.course else "#2F4156"
+            course_color = course_pill_map.get(t.course_id, "#2B3E54")
             is_done = (t.status == "done")
             is_overdue = (t.date < today and t.status == "todo")
             is_fixed = bool(getattr(t, "is_fixed", False))
@@ -190,6 +233,7 @@ def render_planner():
         course_by_id = {c.id: c.name for c in courses}
         for fc in fixed_commitments:
             fc_cname = course_by_id.get(fc.course_id, "Commitment") if fc.course_id else "Personal"
+            is_assignment = (str(fc.commitment_type or "").lower() == "assignment")
             fc_dates: List[datetime.date] = []
             if fc.date:
                 fc_dates.append(fc.date)
@@ -199,13 +243,23 @@ def render_planner():
                     if cand.weekday() == fc.weekday:
                         fc_dates.append(cand)
             for fc_d in fc_dates:
-                fc_start = f"{fc_d.isoformat()}T{fc.start_time}:00" if (fc.start_time and fc.end_time) else fc_d.isoformat()
+                has_range = bool(fc.start_time and fc.end_time and fc.start_time != fc.end_time)
+                fc_start = f"{fc_d.isoformat()}T{fc.start_time}:00" if has_range else fc_d.isoformat()
+                if is_assignment:
+                    due_time_lbl = f" ({fc.start_time})" if fc.start_time else ""
+                    pill_title = f"[DUE] {fc.title}{due_time_lbl}"
+                    pill_color = "#DC2626" if fc_d < today else "#D97706"
+                    slot_lbl = f"Due {fc.start_time}" if fc.start_time else "All Day"
+                else:
+                    pill_title = f"[{fc.commitment_type.upper()}] {fc.title}"
+                    pill_color = "#475569"
+                    slot_lbl = f"{fc.start_time}-{fc.end_time}" if has_range else "All Day"
                 fc_ev: Dict[str, Any] = {
                     "id": f"fixed_{fc.id}_{fc_d.isoformat()}",
-                    "title": f"[{fc.commitment_type.upper()}] {fc.title}",
+                    "title": pill_title,
                     "start": fc_start,
-                    "allDay": not (fc.start_time and fc.end_time),
-                    "color": "#475569",
+                    "allDay": not has_range,
+                    "color": pill_color,
                     "textColor": "#FFFFFF",
                     "editable": False,
                     "extendedProps": {
@@ -214,10 +268,10 @@ def render_planner():
                         "title": fc.title,
                         "commitment_type": fc.commitment_type,
                         "course_name": fc_cname,
-                        "time_slot": f"{fc.start_time}-{fc.end_time}" if (fc.start_time and fc.end_time) else "All Day",
+                        "time_slot": slot_lbl,
                     }
                 }
-                if fc.start_time and fc.end_time:
+                if has_range:
                     fc_ev["end"] = f"{fc_d.isoformat()}T{fc.end_time}:00"
                 calendar_events.append(fc_ev)
 
@@ -256,18 +310,98 @@ def render_planner():
         }
 
         custom_css = """
-        .fc-event {
-            border-radius: 6px;
-            padding: 2px 4px;
-            font-size: 12px;
-            font-weight: 500;
-            border: none;
-            box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+        .fc {
+            font-family: 'Plus Jakarta Sans', 'Inter', sans-serif !important;
+            background: transparent !important;
         }
-        .fc-daygrid-day-number {
-            font-size: 13px;
-            font-weight: 600;
-            color: #2F4156;
+        .fc .fc-toolbar {
+            margin-bottom: 14px !important;
+        }
+        .fc .fc-toolbar-title {
+            font-size: 20px !important;
+            font-weight: 800 !important;
+            color: #243447 !important;
+            letter-spacing: -0.3px !important;
+        }
+        .fc .fc-button-primary {
+            background-color: #2B3E54 !important;
+            border-color: #2B3E54 !important;
+            color: #FFFFFF !important;
+            border-radius: 9px !important;
+            font-weight: 600 !important;
+            font-size: 12.5px !important;
+            padding: 5px 12px !important;
+            text-transform: lowercase !important;
+            box-shadow: none !important;
+        }
+        .fc .fc-button-primary:hover,
+        .fc .fc-button-primary:not(:disabled):active,
+        .fc .fc-button-primary.fc-button-active {
+            background-color: #1A2838 !important;
+            border-color: #1A2838 !important;
+            color: #FFFFFF !important;
+        }
+        .fc .fc-button-primary:disabled {
+            background-color: #6B7E91 !important;
+            border-color: #6B7E91 !important;
+            opacity: 0.75 !important;
+        }
+        .fc-theme-standard .fc-scrollgrid {
+            border: 1.5px solid #2B3E54 !important;
+            border-radius: 14px !important;
+            overflow: hidden !important;
+            background: #FAF9F6 !important;
+        }
+        .fc-theme-standard td, .fc-theme-standard th {
+            border-color: #C9D3DC !important;
+        }
+        .fc .fc-col-header-cell {
+            background: #EFEFEB !important;
+            padding: 7px 0 !important;
+            border-bottom: 1.5px solid #2B3E54 !important;
+        }
+        .fc .fc-col-header-cell-cushion {
+            color: #243447 !important;
+            font-weight: 700 !important;
+            font-size: 12.5px !important;
+            text-decoration: none !important;
+        }
+        .fc .fc-daygrid-day-number {
+            font-size: 12.5px !important;
+            font-weight: 700 !important;
+            color: #243447 !important;
+            padding: 5px 7px !important;
+            text-decoration: none !important;
+        }
+        .fc .fc-day-other .fc-daygrid-day-number {
+            color: #9AA7B4 !important;
+            font-weight: 500 !important;
+        }
+        .fc .fc-day-today {
+            background-color: rgba(184, 205, 226, 0.22) !important;
+        }
+        .fc .fc-day-today .fc-daygrid-day-number {
+            background: #B8CDE2 !important;
+            border: 1.5px solid #243447 !important;
+            color: #243447 !important;
+            border-radius: 999px !important;
+            min-width: 24px !important;
+            height: 24px !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            margin: 3px 4px 2px 0 !important;
+            padding: 0 6px !important;
+        }
+        .fc-event {
+            border-radius: 999px !important;
+            padding: 2px 8px !important;
+            font-size: 11px !important;
+            font-weight: 600 !important;
+            border: none !important;
+            margin: 1.5px 3px !important;
+            box-shadow: 0 1px 2px rgba(36, 52, 71, 0.12) !important;
+            cursor: pointer !important;
         }
         """
 
@@ -275,6 +409,7 @@ def render_planner():
         cal_state = calendar(
             events=calendar_events,
             options=calendar_options,
+            callbacks=["eventClick", "eventChange"],
             custom_css=custom_css,
             key="unipilot_fullcalendar"
         )
@@ -299,173 +434,353 @@ def render_planner():
                     except Exception as e:
                         st.error(f"Failed to reschedule task: {e}")
 
-            # Handle Event Click (Details & Actions Panel)
             event_click = cal_state.get("eventClick")
             if event_click and "event" in event_click:
                 clicked_event = event_click["event"]
                 props = clicked_event.get("extendedProps", {})
-                
-                st.markdown("---")
-                if props.get("type") == "task":
-                    t_id = props.get("task_id")
-                    st.subheader(f"Task: {props.get('title')}")
-                    col_info1, col_info2, col_info3, col_info4 = st.columns(4)
-                    col_info1.write(f"**Course:** {props.get('course_name')}")
-                    col_info2.write(f"**Remaining Duration:** {props.get('duration')}h")
-                    col_info3.write(f"**Time Slot:** {props.get('time_slot', 'All Day')}")
-                    col_info4.write(f"**Logged / Status:** {props.get('completed_minutes', 0)}m ({str(props.get('status', 'todo')).title()})")
+                click_sig = (
+                    clicked_event.get("id"),
+                    props.get("type"),
+                    clicked_event.get("start"),
+                )
+                if click_sig != st.session_state.get("planner_dismissed_click_sig"):
+                    prev_sel = st.session_state.get("planner_selected_event")
+                    new_sel = {
+                        "type": props.get("type"),
+                        "task_id": props.get("task_id"),
+                        "commitment_id": props.get("commitment_id"),
+                        "course_id": props.get("course_id"),
+                        "click_sig": click_sig,
+                    }
+                    if prev_sel != new_sel:
+                        st.session_state["planner_edit_open"] = False
+                    st.session_state["planner_selected_event"] = new_sel
 
-                    btn_c1, btn_c2, btn_c3, btn_c4 = st.columns(4)
-                    with btn_c1:
-                        if props.get("status") != "done":
-                            if st.button("Mark Done", key=f"btn_done_{t_id}", use_container_width=True):
-                                update_task(db, task_id=t_id, status="done")
+        selected_ev = st.session_state.get("planner_selected_event")
+        if selected_ev:
+            ev_type = selected_ev.get("type")
+            course_opts = [None] + [c.id for c in courses]
+            course_label_map = {None: "General / No Course", **{c.id: c.name for c in courses}}
+
+            def _clear_selection():
+                st.session_state["planner_dismissed_click_sig"] = selected_ev.get("click_sig")
+                st.session_state.pop("planner_selected_event", None)
+                st.session_state["planner_edit_open"] = False
+
+            if ev_type == "task":
+                from database.repositories import get_task_by_id
+                t_id = int(selected_ev.get("task_id") or 0)
+                t_obj = get_task_by_id(db, t_id)
+                if t_obj is None:
+                    _clear_selection()
+                else:
+                    c_name = t_obj.course.name if t_obj.course else "General"
+                    time_disp = f"{t_obj.start_time}-{t_obj.end_time}" if (t_obj.start_time and t_obj.end_time) else "All Day"
+                    st.markdown("---")
+                    with st.container(key=f"outlined_card_selected_task_{t_id}"):
+                        hdr_c1, hdr_c2 = st.columns([4.2, 0.8])
+                        with hdr_c1:
+                            st.subheader(f"Task: {t_obj.title}")
+                        with hdr_c2:
+                            if st.button("Close", key=f"btn_close_task_{t_id}", use_container_width=True):
+                                _clear_selection()
                                 st.rerun()
-                        else:
-                            if st.button("Mark Todo", key=f"btn_todo_{t_id}", use_container_width=True):
-                                update_task(db, task_id=t_id, status="todo")
+
+                        col_info1, col_info2, col_info3, col_info4 = st.columns(4)
+                        col_info1.write(f"**Course:** {c_name}")
+                        col_info2.write(f"**Date:** {t_obj.date.strftime('%b %d, %Y')}")
+                        col_info3.write(f"**Duration / Time:** {float(t_obj.duration_hours or 1.0):g}h • {time_disp}")
+                        col_info4.write(f"**Status:** {str(t_obj.status or 'todo').title()} ({int(t_obj.completed_minutes or 0)}m logged)")
+
+                        if getattr(t_obj, "description", None):
+                            st.caption(f"Notes: {t_obj.description}")
+
+                        btn_c1, btn_c2, btn_c3, btn_c4 = st.columns(4)
+                        with btn_c1:
+                            edit_label = "Hide Edit Form" if st.session_state.get("planner_edit_open") else "Edit Task"
+                            if st.button(edit_label, key=f"btn_toggle_edit_task_{t_id}", type="primary", use_container_width=True):
+                                st.session_state["planner_edit_open"] = not st.session_state.get("planner_edit_open", False)
                                 st.rerun()
-                    with btn_c2:
-                        new_dur = st.number_input("Duration (h)", min_value=0.5, max_value=8.0, value=float(props.get("duration", 1.0)), step=0.5, key=f"dur_{t_id}")
-                        if st.button("Save Duration", key=f"btn_dur_{t_id}", use_container_width=True):
-                            update_task(db, task_id=t_id, duration_hours=new_dur)
-                            st.rerun()
-                    with btn_c3:
-                        if st.button("Skip Session", key=f"btn_skip_{t_id}", use_container_width=True):
-                            update_task(db, task_id=t_id, status="skipped")
-                            st.rerun()
-                    with btn_c4:
-                        if st.button("Delete", key=f"btn_del_{t_id}", use_container_width=True):
-                            delete_task(db, task_id=t_id)
-                            st.rerun()
-
-                    # Partial Progress Logging
-                    prog_c1, prog_c2 = st.columns([2, 1])
-                    with prog_c1:
-                        add_min = st.number_input("Log Completed Minutes", min_value=15, max_value=480, value=60, step=15, key=f"logmin_{t_id}")
-                    with prog_c2:
-                        st.markdown("<div style='margin-top:26px'></div>", unsafe_allow_html=True)
-                        if st.button("Log Study Progress", key=f"btn_logmin_{t_id}", use_container_width=True):
-                            from database.repositories import commit_schedule_proposal
-                            prop = AdaptiveScheduler.propose_update_session_progress(db, completed_minutes=int(add_min), task_identifier=props.get("title"))
-                            ok, _, err = commit_schedule_proposal(db, prop)
-                            if ok:
-                                st.toast(prop["summary"])
+                        with btn_c2:
+                            if st.button("Delete Task", key=f"btn_del_{t_id}", use_container_width=True):
+                                backup_tasks_state(db, f"Deleted task: {t_obj.title}")
+                                delete_task(db, task_id=t_id)
+                                _clear_selection()
+                                st.toast(f"Deleted task '{t_obj.title}'")
                                 st.rerun()
-                            else:
-                                st.error(err or "Failed to log progress.")
-
-                    # Optional Task Timing (Add / Update / Clear on Click)
-                    tm_c1, tm_c2, tm_c3, tm_c4 = st.columns([1.4, 1.4, 1.1, 1.1])
-                    with tm_c1:
-                        inp_start = st.text_input("Start Time (HH:MM)", value=props.get("start_time") or "", placeholder="e.g. 16:00", key=f"task_st_{t_id}")
-                    with tm_c2:
-                        inp_end = st.text_input("End Time (HH:MM)", value=props.get("end_time") or "", placeholder="e.g. 17:30", key=f"task_et_{t_id}")
-                    with tm_c3:
-                        st.markdown("<div style='margin-top:26px'></div>", unsafe_allow_html=True)
-                        if st.button("Save Time", key=f"btn_savetm_{t_id}", use_container_width=True):
-                            import re as _re
-                            st_val = inp_start.strip()
-                            et_val = inp_end.strip()
-                            hhmm = r"^(?:[01]?\d|2[0-3]):[0-5]\d$"
-                            if not (_re.match(hhmm, st_val) and _re.match(hhmm, et_val)):
-                                st.error("Enter valid 24h times like 16:00 and 17:30.")
-                            else:
-                                h1, m1 = map(int, st_val.split(":"))
-                                h2, m2 = map(int, et_val.split(":"))
-                                update_task(db, task_id=t_id, start_time=f"{h1:02d}:{m1:02d}", end_time=f"{h2:02d}:{m2:02d}")
-                                st.toast("Updated task timing.")
-                                st.rerun()
-                    with tm_c4:
-                        st.markdown("<div style='margin-top:26px'></div>", unsafe_allow_html=True)
-                        if st.button("Clear Time", key=f"btn_clrtm_{t_id}", use_container_width=True):
-                            update_task(db, task_id=t_id, start_time=None, end_time=None)
-                            st.toast("Cleared task timing.")
-                            st.rerun()
-
-                    # ----------------- AI TASK ASSISTANT -----------------
-                    st.markdown("##### AI Task Co-Pilot")
-                    ai_c1, ai_c2, ai_c3 = st.columns(3)
-                    ai_service = AIService()
-
-                    with ai_c1:
-                        if st.button("Get Study Strategy", key=f"ai_strat_{t_id}", use_container_width=True):
-                            strategy = ai_service.get_task_study_strategy(props.get('title'), props.get('course_name'))
-                            st.session_state[f"strat_res_{t_id}"] = strategy
-
-                    with ai_c2:
-                        if st.button("Generate AI Notes", key=f"ai_notes_{t_id}", use_container_width=True):
-                            with st.spinner("Generating study notes with Gemini..."):
-                                notes_md, _ = ai_service.generate_notes(props.get('course_name'), props.get('title'))
-                                if notes_md:
-                                    create_note(
-                                        db,
-                                        title=f"{props.get('course_name')}: {props.get('title')}",
-                                        content=notes_md,
-                                        course_id=props.get('course_id'),
-                                        topic=props.get('title')
-                                    )
-                                    st.toast("Saved AI notes directly to your Notes Library!")
-
-                    with ai_c3:
-                        if st.button("Practice Quiz on Topic", key=f"ai_quiz_{t_id}", use_container_width=True):
-                            st.session_state["quiz_topic_inp"] = props.get('title')
-                            st.session_state["current_page"] = "Study Tools"
-                            st.rerun()
-
-                    if st.session_state.get(f"strat_res_{t_id}"):
-                        st.info(st.session_state[f"strat_res_{t_id}"])
-
-                elif props.get("type") == "exam":
-                    st.info(f"**End-Semester Examination for {props.get('course_name')}**\n\nExam dates are fixed and cannot be dragged. To edit an exam date, go to the **Courses** page.")
-                elif props.get("type") == "fixed_commitment":
-                    fc_id = props.get("commitment_id")
-                    st.subheader(f"{props.get('title')} ({props.get('commitment_type', 'fixed').title()})")
-                    st.caption(f"Course: {props.get('course_name')} | Current Timing: {props.get('time_slot', 'All Day')}")
-                    fc_t1, fc_t2, fc_t3, fc_t4, fc_t5 = st.columns([1.3, 1.3, 1.0, 1.0, 1.0])
-                    cur_slot = props.get("time_slot", "All Day")
-                    cur_st, cur_et = cur_slot.split("-", 1) if "-" in cur_slot else ("", "")
-                    with fc_t1:
-                        fc_st_inp = st.text_input("Start Time (HH:MM)", value=cur_st, placeholder="e.g. 09:00", key=f"fc_st_{fc_id}")
-                    with fc_t2:
-                        fc_et_inp = st.text_input("End Time (HH:MM)", value=cur_et, placeholder="e.g. 10:00", key=f"fc_et_{fc_id}")
-                    with fc_t3:
-                        st.markdown("<div style='margin-top:26px'></div>", unsafe_allow_html=True)
-                        if st.button("Save Time", key=f"btn_fc_savetm_{fc_id}", use_container_width=True):
-                            import re as _re
-                            from database.models import FixedCommitment
-                            hhmm = r"^(?:[01]?\d|2[0-3]):[0-5]\d$"
-                            if _re.match(hhmm, fc_st_inp.strip()) and _re.match(hhmm, fc_et_inp.strip()):
-                                fc_row = db.query(FixedCommitment).filter(FixedCommitment.id == int(fc_id)).first()
-                                if fc_row:
-                                    h1, m1 = map(int, fc_st_inp.strip().split(":"))
-                                    h2, m2 = map(int, fc_et_inp.strip().split(":"))
-                                    fc_row.start_time = f"{h1:02d}:{m1:02d}"
-                                    fc_row.end_time = f"{h2:02d}:{m2:02d}"
-                                    db.commit()
+                        with btn_c3:
+                            if t_obj.status != "done":
+                                if st.button("Mark Done", key=f"btn_done_{t_id}", use_container_width=True):
+                                    update_task(db, task_id=t_id, status="done")
                                     st.rerun()
                             else:
-                                st.error("Enter valid 24h times (HH:MM).")
-                    with fc_t4:
-                        st.markdown("<div style='margin-top:26px'></div>", unsafe_allow_html=True)
-                        if st.button("Clear Time", key=f"btn_fc_clrtm_{fc_id}", use_container_width=True):
-                            from database.models import FixedCommitment
-                            fc_row = db.query(FixedCommitment).filter(FixedCommitment.id == int(fc_id)).first()
-                            if fc_row:
-                                fc_row.start_time = None
-                                fc_row.end_time = None
-                                db.commit()
+                                if st.button("Mark Todo", key=f"btn_todo_{t_id}", use_container_width=True):
+                                    update_task(db, task_id=t_id, status="todo")
+                                    st.rerun()
+                        with btn_c4:
+                            if st.button("Skip Session", key=f"btn_skip_{t_id}", use_container_width=True):
+                                update_task(db, task_id=t_id, status="skipped")
                                 st.rerun()
-                    with fc_t5:
-                        st.markdown("<div style='margin-top:26px'></div>", unsafe_allow_html=True)
-                        if st.button("Delete", key=f"btn_fc_del_{fc_id}", use_container_width=True):
-                            delete_fixed_commitment(db, int(fc_id))
-                            st.rerun()
 
-        # ----------------- 7. AI & MANUAL STUDY TASK CREATOR -----------------
+                        if st.session_state.get("planner_edit_open"):
+                            with st.form(f"edit_task_form_{t_id}"):
+                                st.markdown("**Edit Task Details**")
+                                ef1, ef2, ef3 = st.columns([2.0, 1.4, 1.2])
+                                with ef1:
+                                    e_title = st.text_input("Title *", value=t_obj.title, key=f"et_title_{t_id}")
+                                with ef2:
+                                    cur_cid = t_obj.course_id if t_obj.course_id in course_opts else None
+                                    e_cid = st.selectbox(
+                                        "Course",
+                                        options=course_opts,
+                                        index=course_opts.index(cur_cid),
+                                        format_func=lambda x: course_label_map[x],
+                                        key=f"et_course_{t_id}",
+                                    )
+                                with ef3:
+                                    status_opts = ["todo", "done", "skipped"]
+                                    cur_st = t_obj.status if t_obj.status in status_opts else "todo"
+                                    e_status = st.selectbox("Status", status_opts, index=status_opts.index(cur_st), key=f"et_status_{t_id}")
+
+                                ef4, ef5, ef6, ef7 = st.columns([1.2, 1.0, 1.0, 1.0])
+                                with ef4:
+                                    e_date = st.date_input("Date", value=t_obj.date, key=f"et_date_{t_id}")
+                                with ef5:
+                                    e_dur = st.number_input("Duration (h)", min_value=0.5, max_value=12.0, value=float(t_obj.duration_hours or 1.0), step=0.5, key=f"et_dur_{t_id}")
+                                with ef6:
+                                    e_start = st.text_input("Start (HH:MM)", value=t_obj.start_time or "", placeholder="e.g. 16:00", key=f"et_st_{t_id}")
+                                with ef7:
+                                    e_end = st.text_input("End (HH:MM)", value=t_obj.end_time or "", placeholder="e.g. 17:30", key=f"et_et_{t_id}")
+
+                                e_desc = st.text_area("Notes / Description (optional)", value=getattr(t_obj, "description", None) or "", height=68, key=f"et_desc_{t_id}")
+
+                                if st.form_submit_button("Save Task Changes", type="primary"):
+                                    import re as _re
+                                    st_val = e_start.strip()
+                                    et_val = e_end.strip()
+                                    hhmm = r"^(?:[01]?\d|2[0-3]):[0-5]\d$"
+                                    if not e_title.strip():
+                                        st.error("Task title cannot be empty.")
+                                    elif (st_val or et_val) and not (_re.match(hhmm, st_val) and _re.match(hhmm, et_val)):
+                                        st.error("Enter both Start and End times in 24h HH:MM format (or leave both blank).")
+                                    else:
+                                        norm_st = None
+                                        norm_et = None
+                                        if st_val and et_val:
+                                            h1, m1 = map(int, st_val.split(":"))
+                                            h2, m2 = map(int, et_val.split(":"))
+                                            norm_st = f"{h1:02d}:{m1:02d}"
+                                            norm_et = f"{h2:02d}:{m2:02d}"
+                                        update_task(
+                                            db,
+                                            task_id=t_id,
+                                            title=e_title.strip(),
+                                            course_id=e_cid,
+                                            date=e_date,
+                                            duration_hours=float(e_dur),
+                                            status=e_status,
+                                            start_time=norm_st,
+                                            end_time=norm_et,
+                                            description=e_desc.strip() or None,
+                                        )
+                                        st.session_state["planner_edit_open"] = False
+                                        st.toast("Saved task updates!")
+                                        st.rerun()
+
+                        with st.expander("Log Study Progress & AI Co-Pilot", expanded=False):
+                            prog_c1, prog_c2 = st.columns([2, 1])
+                            with prog_c1:
+                                add_min = st.number_input("Log Completed Minutes", min_value=15, max_value=480, value=60, step=15, key=f"logmin_{t_id}")
+                            with prog_c2:
+                                st.markdown("<div style='margin-top:26px'></div>", unsafe_allow_html=True)
+                                if st.button("Log Study Progress", key=f"btn_logmin_{t_id}", use_container_width=True):
+                                    from database.repositories import commit_schedule_proposal
+                                    prop = AdaptiveScheduler.propose_update_session_progress(db, completed_minutes=int(add_min), task_identifier=t_obj.title)
+                                    ok, _, err = commit_schedule_proposal(db, prop)
+                                    if ok:
+                                        st.toast(prop["summary"])
+                                        st.rerun()
+                                    else:
+                                        st.error(err or "Failed to log progress.")
+
+                            ai_c1, ai_c2, ai_c3 = st.columns(3)
+                            ai_service = AIService()
+                            with ai_c1:
+                                if st.button("Get Study Strategy", key=f"ai_strat_{t_id}", use_container_width=True):
+                                    strategy = ai_service.get_task_study_strategy(t_obj.title, c_name)
+                                    st.session_state[f"strat_res_{t_id}"] = strategy
+                            with ai_c2:
+                                if st.button("Generate AI Notes", key=f"ai_notes_{t_id}", use_container_width=True):
+                                    with st.spinner("Generating study notes with Gemini..."):
+                                        notes_md, _ = ai_service.generate_notes(c_name, t_obj.title)
+                                        if notes_md:
+                                            create_note(
+                                                db,
+                                                title=f"{c_name}: {t_obj.title}",
+                                                content=notes_md,
+                                                course_id=t_obj.course_id,
+                                                topic=t_obj.title
+                                            )
+                                            st.toast("Saved AI notes directly to your Notes Library!")
+                            with ai_c3:
+                                if st.button("Practice Quiz on Topic", key=f"ai_quiz_{t_id}", use_container_width=True):
+                                    st.session_state["quiz_topic_inp"] = t_obj.title
+                                    st.session_state["current_page"] = "Study Tools"
+                                    st.rerun()
+
+                            if st.session_state.get(f"strat_res_{t_id}"):
+                                st.info(st.session_state[f"strat_res_{t_id}"])
+
+            elif ev_type == "exam":
+                from database.repositories import get_course_by_id, update_course
+                c_id = int(selected_ev.get("course_id") or 0)
+                c_obj = get_course_by_id(db, c_id)
+                if c_obj is None or c_obj.exam_date is None:
+                    _clear_selection()
+                else:
+                    st.markdown("---")
+                    with st.container(key=f"outlined_card_selected_exam_{c_id}"):
+                        hdr_c1, hdr_c2 = st.columns([4.2, 0.8])
+                        with hdr_c1:
+                            st.subheader(f"Exam: {c_obj.name}")
+                        with hdr_c2:
+                            if st.button("Close", key=f"btn_close_exam_{c_id}", use_container_width=True):
+                                _clear_selection()
+                                st.rerun()
+
+                        st.caption(f"Scheduled Exam Date: **{c_obj.exam_date.strftime('%b %d, %Y')}**")
+                        ex_b1, ex_b2, _ = st.columns([1.2, 1.2, 2.6])
+                        with ex_b1:
+                            ex_lbl = "Hide Edit Form" if st.session_state.get("planner_edit_open") else "Edit Exam Date"
+                            if st.button(ex_lbl, key=f"btn_toggle_edit_exam_{c_id}", type="primary", use_container_width=True):
+                                st.session_state["planner_edit_open"] = not st.session_state.get("planner_edit_open", False)
+                                st.rerun()
+                        with ex_b2:
+                            if st.button("Delete Exam Date", key=f"btn_del_exam_{c_id}", use_container_width=True):
+                                update_course(db, c_obj.id, exam_date=None)
+                                _clear_selection()
+                                st.toast(f"Removed exam date for {c_obj.name}")
+                                st.rerun()
+
+                        if st.session_state.get("planner_edit_open"):
+                            with st.form(f"edit_exam_form_{c_id}"):
+                                new_ex_date = st.date_input("New Exam Date", value=c_obj.exam_date, key=f"ed_ex_{c_id}")
+                                if st.form_submit_button("Save Exam Date", type="primary"):
+                                    update_course(db, c_obj.id, exam_date=new_ex_date)
+                                    st.session_state["planner_edit_open"] = False
+                                    st.toast(f"Updated exam date for {c_obj.name}!")
+                                    st.rerun()
+
+            elif ev_type == "fixed_commitment":
+                from database.models import FixedCommitment
+                fc_id = int(selected_ev.get("commitment_id") or 0)
+                fc_row = db.query(FixedCommitment).filter(FixedCommitment.id == fc_id).first()
+                if fc_row is None:
+                    _clear_selection()
+                else:
+                    fc_cname = course_label_map.get(fc_row.course_id, "Personal")
+                    fc_time = f"{fc_row.start_time}-{fc_row.end_time}" if (fc_row.start_time and fc_row.end_time) else "All Day"
+                    st.markdown("---")
+                    with st.container(key=f"outlined_card_selected_fc_{fc_id}"):
+                        hdr_c1, hdr_c2 = st.columns([4.2, 0.8])
+                        with hdr_c1:
+                            st.subheader(f"Event: {fc_row.title} ({str(fc_row.commitment_type or 'personal').title()})")
+                        with hdr_c2:
+                            if st.button("Close", key=f"btn_close_fc_{fc_id}", use_container_width=True):
+                                _clear_selection()
+                                st.rerun()
+
+                        st.caption(
+                            f"Course: {fc_cname} | Timing: {fc_time}"
+                            + (f" | Date: {fc_row.date.strftime('%b %d, %Y')}" if fc_row.date else " | Recurring Weekly")
+                            + (f" | Venue: {fc_row.venue}" if fc_row.venue else "")
+                        )
+                        if fc_row.description:
+                            st.caption(f"Notes: {fc_row.description}")
+
+                        fc_b1, fc_b2, _ = st.columns([1.2, 1.2, 2.6])
+                        with fc_b1:
+                            fc_lbl = "Hide Edit Form" if st.session_state.get("planner_edit_open") else "Edit Event"
+                            if st.button(fc_lbl, key=f"btn_toggle_edit_fc_{fc_id}", type="primary", use_container_width=True):
+                                st.session_state["planner_edit_open"] = not st.session_state.get("planner_edit_open", False)
+                                st.rerun()
+                        with fc_b2:
+                            if st.button("Delete Event", key=f"btn_fc_del_{fc_id}", use_container_width=True):
+                                delete_fixed_commitment(db, int(fc_id))
+                                _clear_selection()
+                                st.toast(f"Deleted event '{fc_row.title}'")
+                                st.rerun()
+
+                        if st.session_state.get("planner_edit_open"):
+                            with st.form(f"edit_fc_form_{fc_id}"):
+                                st.markdown("**Edit Event Details**")
+                                fe1, fe2, fe3 = st.columns([2.0, 1.2, 1.2])
+                                with fe1:
+                                    e_fc_title = st.text_input("Title *", value=fc_row.title, key=f"efc_title_{fc_id}")
+                                with fe2:
+                                    ctype_opts = ["assignment", "exam", "class", "personal"]
+                                    cur_ct = fc_row.commitment_type if fc_row.commitment_type in ctype_opts else "personal"
+                                    e_fc_type = st.selectbox("Type", ctype_opts, index=ctype_opts.index(cur_ct), key=f"efc_type_{fc_id}")
+                                with fe3:
+                                    cur_fc_cid = fc_row.course_id if fc_row.course_id in course_opts else None
+                                    e_fc_cid = st.selectbox(
+                                        "Course",
+                                        options=course_opts,
+                                        index=course_opts.index(cur_fc_cid),
+                                        format_func=lambda x: course_label_map[x],
+                                        key=f"efc_course_{fc_id}",
+                                    )
+
+                                fe4, fe5, fe6, fe7 = st.columns([1.2, 1.0, 1.0, 1.2])
+                                with fe4:
+                                    e_fc_date = st.date_input("Date", value=fc_row.date or today, key=f"efc_date_{fc_id}")
+                                with fe5:
+                                    e_fc_st = st.text_input("Start (HH:MM)", value=fc_row.start_time or "", placeholder="e.g. 09:00", key=f"efc_st_{fc_id}")
+                                with fe6:
+                                    e_fc_et = st.text_input("End (HH:MM)", value=fc_row.end_time or "", placeholder="e.g. 10:00", key=f"efc_et_{fc_id}")
+                                with fe7:
+                                    e_fc_venue = st.text_input("Venue (optional)", value=fc_row.venue or "", key=f"efc_venue_{fc_id}")
+
+                                e_fc_desc = st.text_area("Notes / Description (optional)", value=fc_row.description or "", height=68, key=f"efc_desc_{fc_id}")
+
+                                if st.form_submit_button("Save Event Changes", type="primary"):
+                                    import re as _re
+                                    st_val = e_fc_st.strip()
+                                    et_val = e_fc_et.strip()
+                                    hhmm = r"^(?:[01]?\d|2[0-3]):[0-5]\d$"
+                                    if not e_fc_title.strip():
+                                        st.error("Event title cannot be empty.")
+                                    elif (st_val or et_val) and not (_re.match(hhmm, st_val) and _re.match(hhmm, et_val)):
+                                        st.error("Enter both Start and End times in 24h HH:MM format (or leave both blank).")
+                                    else:
+                                        fc_row.title = e_fc_title.strip()
+                                        fc_row.commitment_type = e_fc_type
+                                        fc_row.course_id = e_fc_cid
+                                        if not fc_row.is_recurring:
+                                            fc_row.date = e_fc_date
+                                        if st_val and et_val:
+                                            h1, m1 = map(int, st_val.split(":"))
+                                            h2, m2 = map(int, et_val.split(":"))
+                                            fc_row.start_time = f"{h1:02d}:{m1:02d}"
+                                            fc_row.end_time = f"{h2:02d}:{m2:02d}"
+                                        else:
+                                            fc_row.start_time = None
+                                            fc_row.end_time = None
+                                        fc_row.venue = e_fc_venue.strip() or None
+                                        fc_row.description = e_fc_desc.strip() or None
+                                        db.commit()
+                                        st.session_state["planner_edit_open"] = False
+                                        st.toast("Saved event updates!")
+                                        st.rerun()
+
+        # ----------------- 7. AI, MANUAL STUDY TASK & ASSIGNMENT DEADLINE CREATOR -----------------
         st.markdown("---")
-        with st.expander("Add Study Tasks (AI Goal Generator or Manual)", expanded=False):
-            tab_ai_task, tab_manual_task = st.tabs(["AI Goal-to-Tasks Generator", "Add Single Task Manually"])
+        with st.expander("Add Study Tasks & Assignment Deadlines", expanded=False):
+            tab_ai_task, tab_manual_task, tab_deadline = st.tabs([
+                "AI Goal-to-Tasks Generator",
+                "Add Single Task Manually",
+                "Add Assignment Deadline",
+            ])
 
             course_names = ["(No specific course)"] + [c.name for c in courses]
 
@@ -569,6 +884,49 @@ def render_planner():
                                 source="manual"
                             )
                             st.success(f"Added task '{t_title}' on {t_date.strftime('%b %d')}")
+                            st.rerun()
+
+            with tab_deadline:
+                st.caption("Add assignment or submission deadlines here to display them on the Planner calendar and Dashboard.")
+                with st.form("add_assignment_deadline_form"):
+                    dl1, dl2 = st.columns(2)
+                    with dl1:
+                        dl_title = st.text_input("Assignment Title *", placeholder="e.g. DBMS Normalization Report")
+                        dl_date = st.date_input("Due Date *", value=today, key="dl_due_date")
+                    with dl2:
+                        dl_course = st.selectbox("Course", options=course_names, key="dl_course_sel")
+                        dl_time = st.text_input("Due Time (Optional HH:MM)", value="", placeholder="e.g. 23:59", key="dl_due_time")
+                    dl_notes = st.text_input("Notes / Submission Details (Optional)", placeholder="e.g. Submit PDF on Moodle", key="dl_notes")
+
+                    if st.form_submit_button("Add Assignment Deadline", type="primary"):
+                        import re as _re
+                        due_t = dl_time.strip()
+                        hhmm = r"^(?:[01]?\d|2[0-3]):[0-5]\d$"
+                        if not dl_title.strip():
+                            st.error("Please enter an assignment title.")
+                        elif due_t and not _re.match(hhmm, due_t):
+                            st.error("Enter a valid 24h time like 23:59 (or leave blank).")
+                        else:
+                            dl_cid = None
+                            if dl_course != "(No specific course)":
+                                mc = next((c for c in courses if c.name == dl_course), None)
+                                dl_cid = mc.id if mc else None
+                            norm_due_t = None
+                            if due_t:
+                                h1, m1 = map(int, due_t.split(":"))
+                                norm_due_t = f"{h1:02d}:{m1:02d}"
+                            create_fixed_commitment(
+                                db=db,
+                                title=dl_title.strip(),
+                                commitment_type="assignment",
+                                course_id=dl_cid,
+                                date=dl_date,
+                                is_recurring=False,
+                                start_time=norm_due_t,
+                                end_time=norm_due_t,
+                                description=dl_notes.strip() or None,
+                            )
+                            st.success(f"Added assignment deadline '{dl_title.strip()}' for {dl_date.strftime('%b %d')}!")
                             st.rerun()
 
         # ----------------- 8. FIXED COMMITMENTS & ASSIGNMENT DEADLINES -----------------

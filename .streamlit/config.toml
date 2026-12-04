@@ -5,10 +5,10 @@ gatherUsageStats = false
 showSidebarNavigation = false
 
 [theme]
-primaryColor = "#2F4156"
-backgroundColor = "#F4F7FA"
-secondaryBackgroundColor = "#FFFFFF"
-textColor = "#2F4156"
+primaryColor = "#2B3E54"
+backgroundColor = "#F5F4F1"
+secondaryBackgroundColor = "#B8CDE2"
+textColor = "#243447"
 font = "sans serif"
 
 [server]

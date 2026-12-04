@@ -4,19 +4,36 @@ import pandas as pd
 from database.db import get_db_session
 from database.repositories import (
     get_profile, update_profile, get_settings, update_settings,
+    get_courses, update_course,
     reset_all_data, export_all_data, import_all_data
 )
-from config import DEFAULT_GRADE_SCALE_5PT, DEFAULT_ASSESSMENT_WEIGHTS
+from config import (
+    ASSESSMENT_TYPES,
+    CHRIST_MCA_GRADE_SCALE_4PT,
+    CHRIST_MCA_GRADE_SCALE_10PT,
+    DEFAULT_GRADE_SCALE_5PT,
+    DEFAULT_ASSESSMENT_WEIGHTS,
+)
+from core.grades import (
+    get_course_assessment_components,
+    normalize_assessment_type,
+    normalize_grade_table,
+    validate_assessment_components,
+    validate_grade_table,
+)
+from components.reusable_widgets import render_top_header
 
 def render_settings():
-    st.markdown("## Profile & Settings")
-    st.caption("Manage your student profile, attendance thresholds, 5.0 grade table, and data backup.")
-
     with get_db_session() as db:
         profile = get_profile(db)
         settings = get_settings(db)
+        render_top_header(
+            "PROFILE & SETTINGS",
+            "Manage your student profile, course assessment structures, grading scale, and data backup.",
+            profile=profile,
+        )
 
-        tab_profile, tab_academic, tab_ai, tab_backup = st.tabs(["Profile", "Academic Settings", "Gemini AI Setup", "Backup & Reset"])
+        tab_profile, tab_academic, tab_backup = st.tabs(["Profile", "Academic Settings", "Backup & Reset"])
 
         # ----------------- TAB 1: PROFILE -----------------
         with tab_profile:
@@ -55,9 +72,9 @@ def render_settings():
 
         # ----------------- TAB 2: ACADEMIC SETTINGS -----------------
         with tab_academic:
-            # 1. Attendance & Hours
+            # 1. Attendance, Study Limits & Scale
             with st.form("academic_settings_form"):
-                st.subheader("Attendance & Study Limits")
+                st.subheader("Attendance, Study Limits & Grading Scale")
                 sc1, sc2, sc3 = st.columns(3)
                 with sc1:
                     att_cutoff = st.number_input("Overall Aggregate Cutoff (%)", min_value=50.0, max_value=100.0, value=float(settings.overall_attendance_cutoff), step=1.0)
@@ -68,36 +85,18 @@ def render_settings():
                     att_unit = st.selectbox("Attendance Tracking Unit", ["hours", "classes"], index=0 if cur_unit == "hours" else 1)
                 with sc3:
                     wkend_hrs = st.number_input("Weekend Study Hours Limit", min_value=1.0, max_value=16.0, value=float(settings.weekend_study_hours), step=0.5)
-                    cgpa_scale_val = st.number_input("CGPA Scale", min_value=4.0, max_value=10.0, value=float(settings.cgpa_scale), step=1.0)
+                    scale_options = [4.0, 10.0, 5.0]
+                    cur_scale = float(getattr(settings, "cgpa_scale", 4.0) or 4.0)
+                    if cur_scale not in scale_options:
+                        scale_options.append(cur_scale)
+                    cgpa_scale_val = st.selectbox(
+                        "University CGPA Scale",
+                        scale_options,
+                        index=scale_options.index(cur_scale),
+                        help="Official Christ University MCA grade points are configured on a 4.0 or 10.0 scale.",
+                    )
 
-                # 2. Assessment Weights
-                st.markdown("#### Assessment Component Weightages (%)")
-                st.caption("Must sum to exactly 100%. Shows a warning if the total is different.")
-                weights_dict = json.loads(settings.assessment_weights_json or json.dumps(DEFAULT_ASSESSMENT_WEIGHTS))
-                
-                wc1, wc2, wc3, wc4 = st.columns(4)
-                with wc1:
-                    w_cia1 = st.number_input("CIA 1 (%)", min_value=0.0, max_value=100.0, value=float(weights_dict.get("CIA 1", 20.0)), step=5.0)
-                with wc2:
-                    w_cia2 = st.number_input("CIA 2 (Mid-sem) (%)", min_value=0.0, max_value=100.0, value=float(weights_dict.get("CIA 2", 25.0)), step=5.0)
-                with wc3:
-                    w_cia3 = st.number_input("CIA 3 (%)", min_value=0.0, max_value=100.0, value=float(weights_dict.get("CIA 3", 25.0)), step=5.0)
-                with wc4:
-                    w_endsem = st.number_input("End-sem (%)", min_value=0.0, max_value=100.0, value=float(weights_dict.get("End-sem", 30.0)), step=5.0)
-
-                total_weight = w_cia1 + w_cia2 + w_cia3 + w_endsem
-                if total_weight != 100.0:
-                    st.warning(f"Assessment weightages currently sum to **{total_weight:.1f}%** (should be 100%).")
-                else:
-                    st.success(f"Assessment weightages sum to 100%.")
-
-                if st.form_submit_button("Save Academic Settings", type="primary"):
-                    new_weights = {
-                        "CIA 1": w_cia1,
-                        "CIA 2": w_cia2,
-                        "CIA 3": w_cia3,
-                        "End-sem": w_endsem
-                    }
+                if st.form_submit_button("Save Attendance & Scale Settings", type="primary"):
                     update_settings(
                         db,
                         overall_attendance_cutoff=att_cutoff,
@@ -106,112 +105,252 @@ def render_settings():
                         weekday_study_hours=wkday_hrs,
                         weekend_study_hours=wkend_hrs,
                         cgpa_scale=cgpa_scale_val,
-                        assessment_weights_json=json.dumps(new_weights)
                     )
-                    st.success("Academic settings saved!")
+                    st.success("Academic attendance & scale settings saved!")
                     st.rerun()
 
-            # 3. Editable Grade Table
+            # 2. Course-Specific Assessment Configurations
             st.markdown("---")
-            st.markdown("#### Editable Grade Table (5.0 Scale)")
-            st.caption("Configure percentage boundaries, letter grades, and corresponding grade points. Edit directly in the table below.")
+            st.markdown("#### Course-Specific Assessment Configurations")
+            st.caption(
+                "Configure Theory, Hybrid / Lab, and Practical courses independently. "
+                "Changing one subject does not affect others, and active component weightages must sum to exactly 100%."
+            )
 
-            current_table = json.loads(settings.grade_table_json or json.dumps(DEFAULT_GRADE_SCALE_5PT))
+            all_courses = get_courses(db)
+            if not all_courses:
+                st.info("No courses enrolled yet. Add courses in the Courses page first.")
+            else:
+                overview_rows = []
+                for crs in all_courses:
+                    ctype = normalize_assessment_type(getattr(crs, "assessment_type", "Theory"))
+                    comps = get_course_assessment_components(
+                        assessment_type=ctype,
+                        assessment_config_json=getattr(crs, "assessment_config_json", None),
+                    )
+                    total_w = round(sum(float(x.get("weight", 0.0)) for x in comps), 2)
+                    has_att = any(bool(x.get("is_attendance")) and float(x.get("weight", 0.0)) > 0 for x in comps)
+                    overview_rows.append({
+                        "Course": crs.name,
+                        "Code": getattr(crs, "course_code", None) or "Unset",
+                        "Credits": crs.credits,
+                        "Type": ctype,
+                        "Attendance": "5%" if has_att else "0% (Disabled)",
+                        "Weight Total": f"{total_w:g}%",
+                    })
+                st.dataframe(pd.DataFrame(overview_rows), use_container_width=True, hide_index=True)
+
+                course_labels = {f"{c.name} ({c.credits} cr)": c for c in all_courses}
+                selected_label = st.selectbox(
+                    "Select Subject to Configure",
+                    list(course_labels.keys()),
+                    key="settings_assessment_course_select",
+                )
+                sel_course = course_labels[selected_label]
+                saved_type = normalize_assessment_type(getattr(sel_course, "assessment_type", "Theory"))
+
+                cfg_c1, cfg_c2, cfg_c3 = st.columns([1.4, 1.4, 1.2])
+                with cfg_c1:
+                    chosen_type = st.selectbox(
+                        "Course Assessment Type",
+                        ASSESSMENT_TYPES,
+                        index=ASSESSMENT_TYPES.index(saved_type) if saved_type in ASSESSMENT_TYPES else 0,
+                        key=f"cfg_type_{sel_course.id}",
+                    )
+                with cfg_c2:
+                    course_code_val = st.text_input(
+                        "Course Code (for Portal Sync)",
+                        value=getattr(sel_course, "course_code", None) or "",
+                        placeholder="e.g. MCA231T",
+                        key=f"cfg_code_{sel_course.id}",
+                    )
+                with cfg_c3:
+                    att_enabled_default = (chosen_type != "Practical")
+                    st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
+                    load_template_clicked = st.button(
+                        f"Load {chosen_type} Defaults",
+                        key=f"load_tpl_{sel_course.id}",
+                        use_container_width=True,
+                    )
+
+                state_draft_key = f"cfg_draft_{sel_course.id}_{chosen_type}"
+                if load_template_clicked or state_draft_key not in st.session_state:
+                    if load_template_clicked or chosen_type != saved_type:
+                        base_comps = get_course_assessment_components(chosen_type, None)
+                    else:
+                        base_comps = get_course_assessment_components(
+                            chosen_type, getattr(sel_course, "assessment_config_json", None)
+                        )
+                    st.session_state[state_draft_key] = base_comps
+                    if load_template_clicked:
+                        st.rerun()
+
+                if chosen_type == "Practical":
+                    att_enabled = False
+                    st.caption("Practical course selected: Attendance weightage is locked at **0%** and excluded from portal fetching.")
+                else:
+                    att_has_row = any(bool(x.get("is_attendance")) for x in st.session_state[state_draft_key])
+                    att_enabled = st.checkbox(
+                        "Include Attendance Component (5% / 5 marks)",
+                        value=att_has_row if att_enabled_default else False,
+                        key=f"cfg_att_toggle_{sel_course.id}_{chosen_type}",
+                    )
+
+                raw_draft = list(st.session_state[state_draft_key])
+                if not att_enabled:
+                    raw_draft = [x for x in raw_draft if not x.get("is_attendance")]
+                elif not any(x.get("is_attendance") for x in raw_draft):
+                    raw_draft.append({
+                        "name": "Attendance",
+                        "weight": 5.0,
+                        "max_marks": 5.0,
+                        "is_attendance": True,
+                        "aliases": [],
+                    })
+
+                editor_rows = [
+                    {
+                        "name": str(item.get("name", "")),
+                        "max_marks": float(item.get("max_marks", 100.0)),
+                        "weight": float(item.get("weight", 0.0)),
+                        "is_attendance": bool(item.get("is_attendance", False)),
+                    }
+                    for item in raw_draft
+                ]
+                comp_df = pd.DataFrame(editor_rows)
+                edited_comp_df = st.data_editor(
+                    comp_df,
+                    num_rows="dynamic",
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "name": st.column_config.TextColumn("Component Name", required=True),
+                        "max_marks": st.column_config.NumberColumn("Max Marks", min_value=1.0, max_value=500.0, step=1.0),
+                        "weight": st.column_config.NumberColumn("Weightage (%)", min_value=0.0, max_value=100.0, step=0.5),
+                        "is_attendance": st.column_config.CheckboxColumn(
+                            "Attendance?",
+                            disabled=(chosen_type == "Practical"),
+                        ),
+                    },
+                    key=f"comp_editor_{sel_course.id}_{chosen_type}",
+                )
+
+                cleaned_comps = []
+                for _, row in edited_comp_df.iterrows():
+                    cname = str(row.get("name") or "").strip()
+                    if not cname:
+                        continue
+                    is_att_flag = bool(row.get("is_attendance", False))
+                    if chosen_type == "Practical":
+                        is_att_flag = False
+                    cleaned_comps.append({
+                        "name": cname,
+                        "max_marks": float(row.get("max_marks") or 0.0),
+                        "weight": float(row.get("weight") or 0.0),
+                        "is_attendance": is_att_flag,
+                    })
+
+                is_cfg_valid, cfg_err = validate_assessment_components(cleaned_comps, assessment_type=chosen_type)
+                total_comp_weight = round(sum(float(c["weight"]) for c in cleaned_comps), 2)
+                if is_cfg_valid:
+                    st.success(f"Total configured weightage for **{sel_course.name}**: **{total_comp_weight:g}%** (Valid 100%).")
+                else:
+                    st.error(f"Invalid configuration ({total_comp_weight:g}%): {cfg_err}")
+
+                if st.button(
+                    f"Save Assessment Config for {sel_course.name}",
+                    type="primary",
+                    key=f"save_cfg_{sel_course.id}",
+                    disabled=not is_cfg_valid,
+                ):
+                    extra_fields = (
+                        {"attendance_marks_override": None, "portal_attendance_pct": None, "attendance_sync_source": "disabled"}
+                        if chosen_type == "Practical"
+                        else ({"attendance_sync_source": "manual"} if getattr(sel_course, "attendance_sync_source", None) == "disabled" else {})
+                    )
+                    update_course(
+                        db,
+                        sel_course.id,
+                        course_code=course_code_val.strip() or None,
+                        assessment_type=chosen_type,
+                        assessment_config_json=json.dumps(cleaned_comps),
+                        **extra_fields,
+                    )
+                    st.session_state.pop(state_draft_key, None)
+                    st.success(f"Saved {chosen_type} assessment configuration for {sel_course.name}!")
+                    st.rerun()
+
+            # 3. Editable Grade Table (Christ University MCA Official / Customizable)
+            st.markdown("---")
+            cur_scale_disp = float(getattr(settings, "cgpa_scale", 4.0) or 4.0)
+            st.markdown(f"#### Grading Scale Configuration ({cur_scale_disp:g}.0 Scale)")
+            st.caption(
+                "Official Christ University grading scale uses a 40% minimum pass threshold per subject and aggregate "
+                "(O: >=80% [4.0], A+: 70-79.99% [3.6], A: 60-69.99% [3.2], B+: 55-59.99% [2.8], "
+                "B: 50-54.99% [2.4], C: 45-49.99% [2.0], P: 40-44.99% [1.6], F: <40% [0.0]). "
+                "Displayed grades and grade points strictly read from this unified configuration."
+            )
+
+            pbtn1, pbtn2, pbtn3 = st.columns(3)
+            with pbtn1:
+                if st.button("Load Christ MCA 4.0 Scale", use_container_width=True):
+                    update_settings(
+                        db,
+                        cgpa_scale=4.0,
+                        grade_table_json=json.dumps(CHRIST_MCA_GRADE_SCALE_4PT),
+                    )
+                    st.success("Loaded official Christ University MCA 4.0 grading scale!")
+                    st.rerun()
+            with pbtn2:
+                if st.button("Load Christ MCA 10.0 Scale", use_container_width=True):
+                    update_settings(
+                        db,
+                        cgpa_scale=10.0,
+                        grade_table_json=json.dumps(CHRIST_MCA_GRADE_SCALE_10PT),
+                    )
+                    st.success("Loaded official Christ University MCA 10.0 grading scale!")
+                    st.rerun()
+            with pbtn3:
+                if st.button("Load 5.0 Custom Scale", use_container_width=True):
+                    update_settings(
+                        db,
+                        cgpa_scale=5.0,
+                        grade_table_json=json.dumps(DEFAULT_GRADE_SCALE_5PT),
+                    )
+                    st.success("Loaded 5.0 custom grading scale!")
+                    st.rerun()
+
+            current_table = normalize_grade_table(
+                json.loads(settings.grade_table_json or json.dumps(CHRIST_MCA_GRADE_SCALE_4PT))
+            )
             grade_df = pd.DataFrame(current_table)
-            
+
             edited_grade_df = st.data_editor(
                 grade_df,
                 num_rows="dynamic",
                 use_container_width=True,
+                hide_index=True,
                 column_config={
                     "min": st.column_config.NumberColumn("Min %", min_value=0.0, max_value=100.0, step=0.1),
                     "max": st.column_config.NumberColumn("Max %", min_value=0.0, max_value=100.0, step=0.1),
-                    "grade": st.column_config.TextColumn("Grade Letter"),
+                    "grade": st.column_config.TextColumn("Grade Letter", required=True),
                     "points": st.column_config.NumberColumn("Grade Points", min_value=0.0, max_value=10.0, step=0.1),
+                    "description": st.column_config.TextColumn("Description"),
                 },
                 key="grade_table_editor"
             )
 
-            if st.button("Save Grade Table Changes"):
+            if st.button("Save Grade Table Changes", type="primary"):
                 updated_table_data = edited_grade_df.to_dict(orient="records")
-                update_settings(db, grade_table_json=json.dumps(updated_table_data))
-                st.success("Grade table updated successfully!")
-                st.rerun()
+                ok_gt, gt_err = validate_grade_table(updated_table_data, scale=cur_scale_disp)
+                if not ok_gt:
+                    st.error(f"Invalid grade table: {gt_err}")
+                else:
+                    update_settings(db, grade_table_json=json.dumps(normalize_grade_table(updated_table_data)))
+                    st.success("Grade table validated and saved!")
+                    st.rerun()
 
-        # ----------------- TAB 3: GEMINI AI SETUP -----------------
-        with tab_ai:
-            st.subheader("Google Gemini API Integration")
-            st.caption("Powers syllabus topic extraction, smart schedule adjustments, study notes, and quizzes.")
-
-            from core.ai_service import AIService, get_gemini_api_key
-            current_key = get_gemini_api_key()
-            service = AIService()
-
-            if service.is_configured():
-                st.success(" **Gemini API is active and connected!** Using model `gemini-2.5-flash` via official `google-genai` SDK.")
-            else:
-                st.info(" **Gemini API key is currently not configured.** UniPilot is running in offline heuristic fallback mode.")
-
-            st.markdown("#### How to get a free Gemini API Key:")
-            st.markdown(
-                """
-                1. Go to [Google AI Studio](https://aistudio.google.com/app/apikey).
-                2. Sign in with your Google account and click **Create API Key**.
-                3. Copy your key and save it using any of the methods below.
-                """
-            )
-
-            st.markdown("---")
-            st.markdown("#### Method 1: Enter Key Directly in App")
-            input_key = st.text_input("Gemini API Key", value=current_key, type="password", placeholder="AIzaSy...", help="Your key is kept safe and never displayed in plain text.")
-            
-            c_k1, c_k2, _ = st.columns([1.5, 1.5, 3])
-            with c_k1:
-                if st.button("Save API Key", type="primary", key="save_gemini_key_btn"):
-                    if input_key.strip():
-                        st.session_state["GEMINI_API_KEY"] = input_key.strip()
-                        try:
-                            import os
-                            secrets_path = os.path.join(os.getcwd(), ".streamlit", "secrets.toml")
-                            with open(secrets_path, "w") as f:
-                                f.write(f'GEMINI_API_KEY = "{input_key.strip()}"\n')
-                        except Exception:
-                            pass
-                        st.success("API Key saved! Gemini features are now active.")
-                        st.rerun()
-                    else:
-                        st.error("Please enter a non-empty API key.")
-            with c_k2:
-                if st.button("Test Connection", key="test_gemini_key_btn"):
-                    with st.spinner("Testing connection to Gemini..."):
-                        test_service = AIService(api_key=input_key.strip() or current_key)
-                        res, err = test_service.generate_text("Reply with 'Gemini connection verified!' only.")
-                        if res:
-                            st.success(f"Success: {res.strip()}")
-                        else:
-                            st.error(f"Connection failed: {err}")
-
-            st.markdown("---")
-            st.markdown("#### Method 2: Configure via Files (Local or Production)")
-            st.markdown(
-                """
-                - **Option A (`.streamlit/secrets.toml`)**:
-                  ```toml
-                  GEMINI_API_KEY = "AIzaSyYourActualKeyHere"
-                 ```
-                - **Option B (`.env` file)**:
-                  ```bash
-                  GEMINI_API_KEY="AIzaSyYourActualKeyHere"
-                 ```
-                - **Option C (Environment Variable)**:
-                  ```bash
-                  export GEMINI_API_KEY="AIzaSyYourActualKeyHere"
-                 streamlit run app.py
-                  ```
-                """
-            )
-
-        # ----------------- TAB 4: BACKUP & RESET -----------------
+        # ----------------- TAB 3: BACKUP & RESET -----------------
         with tab_backup:
             st.subheader("Data Export & Import Backup")
             st.caption("Keep a backup of your courses, attendance, marks, and study planner on your local machine.")

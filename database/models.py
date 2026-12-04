@@ -44,7 +44,14 @@ class Course(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(150), nullable=False, unique=True)
+    course_code = Column(String(40), nullable=True)
     credits = Column(Integer, default=4)
+    assessment_type = Column(String(30), default="Theory")  # 'Theory', 'Hybrid / Lab', 'Practical'
+    assessment_config_json = Column(Text, nullable=True)
+    attendance_marks_override = Column(Float, nullable=True)
+    portal_attendance_pct = Column(Float, nullable=True)
+    attendance_sync_source = Column(String(30), default="manual")
+    attendance_synced_at = Column(DateTime, nullable=True)
     total_classes_expected = Column(Integer, nullable=True)
     attended_classes = Column(Integer, default=0)
     held_classes = Column(Integer, default=0)
@@ -123,12 +130,26 @@ class MarkEntry(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     course_id = Column(Integer, ForeignKey("courses.id", ondelete="CASCADE"), nullable=False)
-    component = Column(String(50), nullable=False)  # 'CIA 1', 'CIA 2', 'CIA 3', 'End-sem'
+    component = Column(String(100), nullable=False)
     max_marks = Column(Float, default=100.0)
     scored_marks = Column(Float, nullable=True)
     is_confirmed = Column(Boolean, default=False)
+    status = Column(String(20), default="not_entered")  # 'not_entered', 'expected', 'confirmed'
 
     course = relationship("Course", back_populates="marks")
+
+
+class SemesterRecord(Base):
+    __tablename__ = "semester_records"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    semester_number = Column(Integer, nullable=False, default=1)
+    course_name = Column(String(150), nullable=False)
+    course_code = Column(String(40), nullable=True)
+    credits = Column(Float, nullable=False, default=4.0)
+    grade_letter = Column(String(10), nullable=False, default="A")
+    grade_points = Column(Float, nullable=False, default=0.0)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
 class Note(Base):
@@ -222,3 +243,20 @@ class AttendanceSession(Base):
 
     course = relationship("Course", back_populates="attendance_sessions")
     activity = relationship("AttendanceActivity", back_populates="attendance_sessions")
+
+
+class UserAccount(Base):
+    __tablename__ = "user_accounts"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    email = Column(String(200), nullable=False, unique=True, index=True)
+    full_name = Column(String(150), nullable=False)
+    degree_semester = Column(String(150), nullable=True)
+    password_hash = Column(String(128), nullable=False)
+    password_salt = Column(String(64), nullable=False)
+    auth_provider = Column(String(30), default="local")  # 'local' or 'google'
+    is_legacy_owner = Column(Boolean, default=False)
+    workspace_db_path = Column(String(300), nullable=True)
+    remember_token_hash = Column(String(128), nullable=True, index=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    last_login_at = Column(DateTime, nullable=True)

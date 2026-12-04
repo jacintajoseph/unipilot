@@ -14,7 +14,9 @@ from database.repositories import (
     create_attendance_session,
     update_attendance_session,
     delete_attendance_session,
+    get_profile,
 )
+from components.reusable_widgets import render_top_header
 from core.attendance import (
     analyze_database_attendance,
     simulate_attendance_scenario,
@@ -91,14 +93,9 @@ def _status_summary_message(analysis: dict, unit_singular: str, unit_plural: str
 
 
 def render_attendance():
-    st.markdown(
-        "<div style='display:flex; justify-content:space-between; align-items:baseline; margin-bottom:8px;'>"
-        "<h3 style='margin:0; color:#2F4156; font-weight:700; letter-spacing:-0.3px;'>Attendance</h3>"
-        "</div>",
-        unsafe_allow_html=True,
-    )
-
     with get_db_session() as db:
+        profile = get_profile(db)
+        render_top_header("ATTENDANCE", profile=profile)
         settings = get_settings(db)
         courses = get_courses(db)
         activities = get_attendance_activities(db)
@@ -158,23 +155,36 @@ def render_attendance():
 
             c1, c2, c3 = st.columns(3)
             card_css = (
-                "background:#FFFFFF; border:1px solid #C8D9E6; border-radius:10px; "
-                "padding:14px 16px; min-height:102px;"
+                "background:#FAF9F6; border:1.5px solid #2B3E54; border-radius:16px; "
+                "padding:14px 16px; min-height:106px;"
+            )
+            ring_pct = float(agg_pct) if agg_pct is not None else 0.0
+            circ = 100.53
+            offset = circ * (1.0 - max(0.0, min(100.0, ring_pct)) / 100.0)
+            att_ring_svg = (
+                "<svg width='44' height='44' viewBox='0 0 40 40' style='flex-shrink:0;'>"
+                "<circle cx='20' cy='20' r='16' fill='none' stroke='#DCE5EE' stroke-width='4.5'></circle>"
+                f"<circle cx='20' cy='20' r='16' fill='none' stroke='#2B3E54' stroke-width='4.5' stroke-linecap='round' "
+                f"stroke-dasharray='{circ:.2f}' stroke-dashoffset='{offset:.2f}' transform='rotate(-90 20 20)'></circle>"
+                "</svg>"
             )
             with c1:
                 st.markdown(
-                    f"<div style='{card_css}'>"
-                    f"<div style='font-size:11.5px; font-weight:700; color:#567C8D; text-transform:uppercase; letter-spacing:0.4px;'>Current Aggregate Attendance</div>"
-                    f"<div style='font-size:26px; font-weight:800; color:#2F4156; margin:4px 0 2px 0;'>{agg_val}</div>"
-                    f"<div style='font-size:12px; color:#567C8D;'>{agg_sub}</div>"
+                    f"<div style='{card_css} display:flex; justify-content:space-between; align-items:center;'>"
+                    f"  <div>"
+                    f"    <div style='font-size:11px; font-weight:700; color:#526B84; text-transform:uppercase; letter-spacing:0.4px;'>Current Aggregate Attendance</div>"
+                    f"    <div style='font-size:26px; font-weight:800; color:#243447; margin:4px 0 2px 0;'>{agg_val}</div>"
+                    f"    <div style='font-size:12px; color:#526B84;'>{agg_sub}</div>"
+                    f"  </div>"
+                    f"  {att_ring_svg}"
                     f"</div>",
                     unsafe_allow_html=True,
                 )
             with c2:
                 st.markdown(
                     f"<div style='{card_css}'>"
-                    f"<div style='font-size:11.5px; font-weight:700; color:#567C8D; text-transform:uppercase; letter-spacing:0.4px;'>{u_title} to Reach {overall_cutoff:.0f}%</div>"
-                    f"<div style='font-size:26px; font-weight:800; color:#2F4156; margin:4px 0 4px 0;'>{card2_val}</div>"
+                    f"<div style='font-size:11px; font-weight:700; color:#526B84; text-transform:uppercase; letter-spacing:0.4px;'>{u_title} to Reach {overall_cutoff:.0f}%</div>"
+                    f"<div style='font-size:26px; font-weight:800; color:#243447; margin:4px 0 4px 0;'>{card2_val}</div>"
                     f"<span style='display:inline-block; background:{c2_bg}; color:{c2_accent}; font-size:11.5px; font-weight:700; padding:2px 8px; border-radius:999px;'>{card2_status}</span>"
                     f"</div>",
                     unsafe_allow_html=True,
@@ -182,9 +192,9 @@ def render_attendance():
             with c3:
                 st.markdown(
                     f"<div style='{card_css}'>"
-                    f"<div style='font-size:11.5px; font-weight:700; color:#567C8D; text-transform:uppercase; letter-spacing:0.4px;'>Overall Safe {u_title} to Miss</div>"
-                    f"<div style='font-size:26px; font-weight:800; color:#2F4156; margin:4px 0 4px 0;'>{card3_val}</div>"
-                    f"<span style='display:inline-block; background:{c3_bg}; color:#2F4156; font-size:11.5px; font-weight:600; padding:2px 8px; border-radius:999px;'>{card3_sub}</span>"
+                    f"<div style='font-size:11px; font-weight:700; color:#526B84; text-transform:uppercase; letter-spacing:0.4px;'>Overall Safe {u_title} to Miss</div>"
+                    f"<div style='font-size:26px; font-weight:800; color:#243447; margin:4px 0 4px 0;'>{card3_val}</div>"
+                    f"<span style='display:inline-block; background:{c3_bg}; color:#243447; font-size:11.5px; font-weight:600; padding:2px 8px; border-radius:999px;'>{card3_sub}</span>"
                     f"</div>",
                     unsafe_allow_html=True,
                 )
@@ -260,10 +270,10 @@ def render_attendance():
                 )
 
             table_html = (
-                "<div style='background:#FFFFFF; border:1px solid #C8D9E6; border-radius:10px; overflow-x:auto; margin-bottom:10px;'>"
+                "<div style='background:#FAF9F6; border:1.5px solid #2B3E54; border-radius:14px; overflow:hidden; margin-bottom:12px;'>"
                 "<table style='width:100%; border-collapse:collapse; font-size:13px;'>"
                 "<thead>"
-                "<tr style='background:#F4F7FA; color:#567C8D; font-size:11.5px; text-transform:uppercase; letter-spacing:0.4px;'>"
+                "<tr style='background:#EFEFEB; color:#243447; font-size:11.5px; text-transform:uppercase; letter-spacing:0.4px; border-bottom:1.5px solid #2B3E54;'>"
                 "<th style='padding:9px 10px; text-align:left;'>Subject</th>"
                 "<th style='padding:9px 10px; text-align:right;'>Attended / Conducted</th>"
                 "<th style='padding:9px 10px; text-align:right;'>Current %</th>"

@@ -7,20 +7,25 @@ import pandas as pd
 from database.db import get_db_session
 from database.repositories import (
     get_courses, get_notes, create_note, update_note, delete_note,
-    get_quiz_attempts, record_quiz_attempt, get_course_by_id
+    get_quiz_attempts, record_quiz_attempt, get_course_by_id, get_profile
 )
 from database.models import Course, Note, QuizAttempt
 from core.ai_service import AIService
+from core.timezone_utils import format_ist
+from components.reusable_widgets import render_top_header
 
 def render_study_tools():
-    st.markdown("## Study Tools")
-    st.caption("AI-powered revision notes generator and interactive practice quizzes.")
-
     ai_service = AIService()
-    if not ai_service.is_configured():
-        st.warning(" **Gemini API key is not configured.** Study Tools is operating with high-yield academic offline templates. Add `GEMINI_API_KEY` in Profile & Settings or `.env` for generative AI customization.")
 
     with get_db_session() as db:
+        profile = get_profile(db)
+        render_top_header(
+            "STUDY TOOLS",
+            "AI-powered revision notes generator and interactive practice quizzes.",
+            profile=profile,
+        )
+        if not ai_service.is_configured():
+            st.warning(" **Gemini API key is not configured.** Study Tools is operating with high-yield academic offline templates. Add `GEMINI_API_KEY` in Profile & Settings or `.env` for generative AI customization.")
         courses = get_courses(db)
         if not courses:
             st.info("You don't have any courses added yet. Please head to **Courses** to add your subjects before generating notes or quizzes.")
@@ -32,50 +37,53 @@ def render_study_tools():
         # TAB 1: STUDY NOTES (GENERATE, EDIT, SAVE, SEARCH, DOWNLOAD, DELETE)
         # =========================================================================
         with tab_notes:
-            st.markdown("### Generate New Study Notes")
-
             course_options = {c.name: c for c in courses}
-            col1, col2, col3 = st.columns([2, 3, 2])
-
-            with col1:
-                selected_course_name = st.selectbox("Select Course", list(course_options.keys()), key="note_course_select")
-                selected_course = course_options[selected_course_name]
-
-            with col2:
-                topic_input = st.text_input(
-                    "Topic / Chapter",
-                    placeholder="e.g. Memory Management, Dynamic Programming...",
-                    key="note_topic_input"
+            with st.container(key="outlined_card_gen_notes"):
+                st.markdown(
+                    "<div style='font-size:15.5px; font-weight:800; color:#243447; letter-spacing:0.2px; margin-bottom:8px;'>GENERATE NEW STUDY NOTES</div>",
+                    unsafe_allow_html=True,
                 )
+                col1, col2, col3 = st.columns([2, 3, 2])
 
-            with col3:
-                style_option = st.selectbox(
-                    "Notes Format",
-                    ["Comprehensive University Notes", "Quick Revision Summary", "Exam Formula & Cheatsheet"],
-                    key="note_style_select"
-                )
+                with col1:
+                    selected_course_name = st.selectbox("Select Course", list(course_options.keys()), key="note_course_select")
+                    selected_course = course_options[selected_course_name]
 
-            if st.button("Generate Study Notes", type="primary", key="gen_notes_btn"):
-                if not topic_input.strip():
-                    st.error("Please enter a topic to generate study notes.")
-                else:
-                    with st.spinner(f"Generating academic study notes for '{topic_input}' in {selected_course_name}..."):
-                        notes_md, err = ai_service.generate_notes(
-                            course_name=selected_course_name,
-                            topic=topic_input.strip(),
-                            style=style_option
-                        )
-                        if notes_md:
-                            st.session_state["draft_note"] = {
-                                "course_id": selected_course.id,
-                                "course_name": selected_course_name,
-                                "topic": topic_input.strip(),
-                                "title": f"{selected_course_name}: {topic_input.strip()}",
-                                "content": notes_md
-                            }
-                            st.rerun()
-                        else:
-                            st.error(f"Failed to generate notes: {err}")
+                with col2:
+                    topic_input = st.text_input(
+                        "Topic / Chapter",
+                        placeholder="e.g. Memory Management, Dynamic Programming...",
+                        key="note_topic_input"
+                    )
+
+                with col3:
+                    style_option = st.selectbox(
+                        "Notes Format",
+                        ["Comprehensive University Notes", "Quick Revision Summary", "Exam Formula & Cheatsheet"],
+                        key="note_style_select"
+                    )
+
+                if st.button("Generate Study Notes", type="primary", key="gen_notes_btn"):
+                    if not topic_input.strip():
+                        st.error("Please enter a topic to generate study notes.")
+                    else:
+                        with st.spinner(f"Generating academic study notes for '{topic_input}' in {selected_course_name}..."):
+                            notes_md, err = ai_service.generate_notes(
+                                course_name=selected_course_name,
+                                topic=topic_input.strip(),
+                                style=style_option
+                            )
+                            if notes_md:
+                                st.session_state["draft_note"] = {
+                                    "course_id": selected_course.id,
+                                    "course_name": selected_course_name,
+                                    "topic": topic_input.strip(),
+                                    "title": f"{selected_course_name}: {topic_input.strip()}",
+                                    "content": notes_md
+                                }
+                                st.rerun()
+                            else:
+                                st.error(f"Failed to generate notes: {err}")
 
             # Active Draft Editor & Preview
             if st.session_state.get("draft_note"):
@@ -114,8 +122,10 @@ def render_study_tools():
                         st.rerun()
 
             # Saved Notes Library
-            st.markdown("---")
-            st.markdown("### Saved Notes Library")
+            st.markdown(
+                "<div style='font-size:15.5px; font-weight:800; color:#243447; letter-spacing:0.2px; margin:12px 0 6px 0;'>SAVED NOTES LIBRARY</div>",
+                unsafe_allow_html=True,
+            )
 
             f_c1, f_c2 = st.columns([1.5, 2.5])
             with f_c1:
@@ -139,7 +149,7 @@ def render_study_tools():
             else:
                 for note in saved_notes:
                     course_label = note.course.name if note.course else "General"
-                    time_str = note.updated_at.strftime("%b %d, %Y") if note.updated_at else ""
+                    time_str = format_ist(note.updated_at, fmt="%b %d, %Y, %I:%M %p IST") if note.updated_at else ""
                     expander_label = f" {note.title}  •  {course_label}  ({time_str})"
 
                     with st.expander(expander_label, expanded=False):
@@ -363,7 +373,7 @@ def render_study_tools():
                         "Topic": att.topic or "Quiz",
                         "Score": f"{att.score} / {att.total_questions}",
                         "Accuracy (%)": f"{pct:.1f}%",
-                        "Date": att.attempted_at.strftime("%b %d, %Y %H:%M") if att.attempted_at else ""
+                        "Date": format_ist(att.attempted_at, fmt="%b %d, %Y %I:%M %p IST") if att.attempted_at else ""
                     })
 
                 df_history = pd.DataFrame(history_data)

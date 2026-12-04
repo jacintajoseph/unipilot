@@ -447,8 +447,8 @@ def execute_action(action: Dict[str, Any], db) -> str:
     return "Action processed."
 
 def render_ai_assistant():
-    st.markdown("## AI Assistant")
-    st.caption("Your academic operating system co-pilot. Controls your calendar, courses, attendance, and study tasks.")
+    from database.repositories import get_profile
+    from components.reusable_widgets import render_top_header
 
     ai_service = AIService()
     if "ai_conv_state" not in st.session_state:
@@ -459,29 +459,36 @@ def render_ai_assistant():
 
     # Top Bar Controls: Undo, Clear Chat, State Indicator
     with get_db_session() as db:
+        profile = get_profile(db)
+        render_top_header(
+            "AI ASSISTANT",
+            "Your academic operating system co-pilot. Controls your calendar, courses, attendance, and study tasks.",
+            profile=profile,
+        )
         courses = get_courses(db)
         log_count = db.query(RescheduleLog).count() + db.query(DeletionHistory).filter(DeletionHistory.restored == False).count()  # noqa: E712
-        top_c1, top_c2, top_c3 = st.columns([3.5, 1.3, 1.2])
+        with st.container(key="ai_top_pill_btns"):
+            top_c1, top_c2, top_c3 = st.columns([3.5, 1.3, 1.2])
 
-        with top_c1:
-            if conv_state.state != ConversationState.IDLE:
-                st.caption(f"Assistant State: **{conv_state.state.value.replace('_', ' ')}**")
+            with top_c1:
+                if conv_state.state != ConversationState.IDLE:
+                    st.caption(f"Assistant State: **{conv_state.state.value.replace('_', ' ')}**")
 
-        with top_c2:
-            if log_count > 0:
-                if st.button("Undo Last Change", use_container_width=True, help="Revert the most recent planner modifications"):
-                    if undo_last_reschedule(db):
-                        st.success("Successfully rolled back the last planner change.")
-                        st.rerun()
+            with top_c2:
+                if log_count > 0:
+                    if st.button("Undo Last Change", use_container_width=True, help="Revert the most recent planner modifications"):
+                        if undo_last_reschedule(db):
+                            st.success("Successfully rolled back the last planner change.")
+                            st.rerun()
 
-        with top_c3:
-            if st.button("Reset Chat", use_container_width=True, help="Clear AI Assistant conversation history"):
-                clear_chat_history(db)
-                st.session_state.pop("ai_messages", None)
-                st.session_state.pop("pending_ai_actions", None)
-                st.session_state.pop("pending_schedule_proposal", None)
-                st.session_state["ai_conv_state"] = ConversationSessionState().to_dict()
-                st.rerun()
+            with top_c3:
+                if st.button("Reset Chat", use_container_width=True, help="Clear AI Assistant conversation history"):
+                    clear_chat_history(db)
+                    st.session_state.pop("ai_messages", None)
+                    st.session_state.pop("pending_ai_actions", None)
+                    st.session_state.pop("pending_schedule_proposal", None)
+                    st.session_state["ai_conv_state"] = ConversationSessionState().to_dict()
+                    st.rerun()
 
         # Quick Syllabus Upload Expander for AI
         if courses:
@@ -588,7 +595,7 @@ def render_ai_assistant():
                 ]
             else:
                 initial_welcome = (
-                    " **Hello! I'm UniPilot AI.**\n\n"
+                    "**Hello! I'm your AI Assistant.**\n\n"
                     "I have live context of all your **enrolled courses, attendance, calendar tasks, and exam dates**.\n\n"
                     "**What you can command me to do:**\n"
                     "- **Schedule tasks:** *'Schedule 4 hours a day until Dec 8th across all courses except CPCG'*\n"
@@ -612,8 +619,25 @@ def render_ai_assistant():
         del st.session_state["last_action_applied_msg"]
 
     # Display Chat Conversation
-    for msg in st.session_state["ai_messages"]:
-        with st.chat_message(msg["role"]):
+    for idx_m, msg in enumerate(st.session_state["ai_messages"]):
+        is_bot = (msg["role"] == "assistant")
+        b_key = f"ai_bubble_bot_{idx_m}" if is_bot else f"ai_bubble_user_{idx_m}"
+        with st.container(key=b_key):
+            if is_bot:
+                st.markdown(
+                    "<div style='display:flex; align-items:center; gap:9px; margin-bottom:6px;'>"
+                    "  <div style='width:28px; height:28px; border-radius:50%; background:#B8CDE2; border:1.5px solid #243447; display:flex; align-items:center; justify-content:center;'>"
+                    "    <svg width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='#111827' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3l1.9 5.9L20 11l-6.1 2.1L12 19l-1.9-5.9L4 11l6.1-2.1z'/></svg>"
+                    "  </div>"
+                    "  <span style='font-size:12px; font-weight:700; color:#B8CDE2 !important; letter-spacing:0.4px; text-transform:uppercase;'>AI Assistant &middot; UniPilot</span>"
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    "<div style='font-size:11px; font-weight:700; color:#243447 !important; text-transform:uppercase; letter-spacing:0.4px; margin-bottom:4px;'>You</div>",
+                    unsafe_allow_html=True,
+                )
             if msg.get("image_bytes"):
                 st.image(msg["image_bytes"], width=260)
             st.markdown(msg["content"])

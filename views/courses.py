@@ -1,21 +1,28 @@
+import html
 import streamlit as st
 import datetime
 import pandas as pd
 import json
+from config import ASSESSMENT_TYPES
+from core.grades import normalize_assessment_type
 from database.db import get_db_session
 from database.repositories import (
     get_courses, get_course_by_id, create_course, update_course, delete_course,
-    get_settings, create_task, get_tasks
+    change_course_assessment_type, get_settings, create_task, get_tasks, get_profile
 )
 from core.ai_service import AIService
 from core.scheduler import distribute_topics_into_tasks
 from core.pdf_extractor import extract_text_from_pdf
+from components.reusable_widgets import render_top_header
 
 def render_courses():
-    st.markdown("## Courses & Syllabus")
-    st.caption("Manage courses, upload syllabi (PDF or text), edit topics, and auto-schedule study plans.")
-
     with get_db_session() as db:
+        profile = get_profile(db)
+        render_top_header(
+            "COURSES & SYLLABUS",
+            "Manage courses, upload syllabi (PDF or text), edit topics, and auto-schedule study plans.",
+            profile=profile,
+        )
         settings = get_settings(db)
         courses = get_courses(db)
 
@@ -27,39 +34,48 @@ def render_courses():
 
         # ----------------- TAB 1: COURSE LIST & SYLLABUS -----------------
         with tab_list:
+            dot_palette = ["#2EA473", "#DE9A2E", "#5B50C6", "#2B8AC6", "#2F6E7E", "#D44E82"]
             if not courses:
                 st.info("No courses added yet. Click **Add New Course** to get started.")
             else:
-                for c in courses:
-                    with st.container():
-                        col_c1, col_c2, col_c3, col_c4, col_c5 = st.columns([3, 1, 2, 2, 1.5])
+                for idx_c, c in enumerate(courses):
+                    dot_color = dot_palette[idx_c % len(dot_palette)]
+                    with st.container(key=f"outlined_card_course_{c.id}"):
+                        col_c1, col_c2, col_c3, col_c4, col_c5 = st.columns([3, 1.2, 2, 2, 1.2])
                         with col_c1:
-                            st.markdown(f"<span style='color: {c.color}; font-weight: 700; font-size: 16px;'>● {c.name}</span>", unsafe_allow_html=True)
+                            st.markdown(f"<span style='color:{dot_color}; font-size:14px;'>●</span> <span style='color:#243447; font-weight:800; font-size:15.5px;'>{c.name}</span>", unsafe_allow_html=True)
                         with col_c2:
-                            st.write(f"**{c.credits}** credits")
+                            st.markdown(f"<div style='padding-top:2px; font-size:13.5px; color:#243447;'><b>{c.credits}</b> credits</div>", unsafe_allow_html=True)
                         with col_c3:
-                            exp_txt = f"{c.total_classes_expected} classes"if c.total_classes_expected else "Not set"
-                            st.write(f"Expected: {exp_txt}")
+                            exp_txt = f"{c.total_classes_expected} classes" if c.total_classes_expected else "Not set"
+                            st.markdown(f"<div style='padding-top:2px; font-size:13.5px; color:#243447;'>Expected: <b>{exp_txt}</b></div>", unsafe_allow_html=True)
                         with col_c4:
                             exam_txt = c.exam_date.strftime("%b %d, %Y") if c.exam_date else "Not set"
-                            st.write(f"Exam: {exam_txt}")
+                            st.markdown(f"<div style='padding-top:2px; font-size:13.5px; color:#243447;'>Exam: <b>{exam_txt}</b></div>", unsafe_allow_html=True)
                         with col_c5:
                             if st.button("Delete", key=f"del_course_{c.id}", help=f"Delete course {c.name}"):
                                 delete_course(db, c.id)
                                 st.toast(f"Deleted course {c.name}")
                                 st.rerun()
 
-                        # Syllabus Status Badge & Actions
-                        syl_col_info, syl_col_btn = st.columns([3, 2])
-                        with syl_col_info:
-                            if c.syllabus_topics_json:
-                                try:
-                                    s_topics = json.loads(c.syllabus_topics_json)
-                                    st.markdown(f"<span style='background-color: #C8D9E6; color: #2F4156; padding: 2px 8px; border-radius: 4px; font-size: 13px; font-weight: 600;'> Syllabus: {len(s_topics)} topics saved</span>", unsafe_allow_html=True)
-                                except Exception:
-                                    st.markdown("<span style='background-color: #C8D9E6; color: #2F4156; padding: 2px 8px; border-radius: 4px; font-size: 13px; font-weight: 600;'> Syllabus: Uploaded</span>", unsafe_allow_html=True)
-                            else:
-                                st.markdown("<span style='background-color: #FEF3C7; color: #B45309; padding: 2px 8px; border-radius: 4px; font-size: 13px;'> Syllabus: None uploaded (AI will use standard curriculum)</span>", unsafe_allow_html=True)
+                        # Syllabus & Assessment Type Badges
+                        cur_atype = normalize_assessment_type(getattr(c, "assessment_type", "Theory"))
+                        code_str = getattr(c, "course_code", None)
+                        type_badge_txt = f"{cur_atype}" + (f" • {html.escape(code_str)}" if code_str else "")
+                        type_badge_html = (
+                            f"<span style='display:inline-block; background:#E9EFF5; color:#243447; "
+                            f"border:1px solid #C5D4E4; padding:3px 10px; border-radius:999px; "
+                            f"font-size:12px; font-weight:700; margin-right:6px; margin-bottom:8px;'>"
+                            f"{html.escape(type_badge_txt)}</span>"
+                        )
+                        if c.syllabus_topics_json:
+                            try:
+                                s_topics = json.loads(c.syllabus_topics_json)
+                                st.markdown(f"{type_badge_html}<span style='display:inline-block; background:#D9E6F2; color:#243447; border:1px solid #B5CBE0; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:700; margin-bottom:8px;'>Syllabus: {len(s_topics)} topics saved</span>", unsafe_allow_html=True)
+                            except Exception:
+                                st.markdown(f"{type_badge_html}<span style='display:inline-block; background:#D9E6F2; color:#243447; border:1px solid #B5CBE0; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:700; margin-bottom:8px;'>Syllabus: Uploaded</span>", unsafe_allow_html=True)
+                        else:
+                            st.markdown(f"{type_badge_html}<span style='display:inline-block; background:#F8EBD8; color:#8A5300; border:1px solid #EAD1AE; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; margin-bottom:8px;'>Syllabus: None uploaded (AI will use standard curriculum)</span>", unsafe_allow_html=True)
 
                         # Syllabus Management Expander
                         with st.expander(f"Upload or View Syllabus for {c.name}", expanded=False):
@@ -122,9 +138,11 @@ def render_courses():
                         # Inline expander for editing course parameters
                         with st.expander(f"Edit Course Details ({c.name})", expanded=False):
                             with st.form(f"edit_course_form_{c.id}"):
+                                prev_atype = normalize_assessment_type(getattr(c, "assessment_type", "Theory"))
                                 ec1, ec2 = st.columns(2)
                                 with ec1:
                                     edit_name = st.text_input("Course Name", value=c.name)
+                                    edit_code = st.text_input("Course Code (for Portal Sync)", value=getattr(c, "course_code", None) or "", placeholder="e.g. MCA231T")
                                     edit_credits = st.number_input("Credits", min_value=1, max_value=10, value=int(c.credits))
                                     edit_cutoff = st.number_input(
                                         "Attendance Cutoff (%)",
@@ -135,6 +153,13 @@ def render_courses():
                                         help="Leave as default or set a course-specific cutoff."
                                     )
                                 with ec2:
+                                    edit_assessment_type = st.selectbox(
+                                        "Course Assessment Type",
+                                        ASSESSMENT_TYPES,
+                                        index=ASSESSMENT_TYPES.index(prev_atype) if prev_atype in ASSESSMENT_TYPES else 0,
+                                        key=f"edit_atype_{c.id}",
+                                        help="Switching type loads its default component weightages without affecting other subjects.",
+                                    )
                                     edit_expected = st.number_input(
                                         "Total Classes Expected in Semester",
                                         min_value=0,
@@ -152,15 +177,16 @@ def render_courses():
                                         db,
                                         course_id=c.id,
                                         name=edit_name.strip(),
+                                        course_code=edit_code.strip() or None,
                                         credits=edit_credits,
                                         total_classes_expected=edit_expected if edit_expected > 0 else None,
                                         cutoff_pct=edit_cutoff,
                                         exam_date=edit_exam_date
                                     )
-                                    st.success(f"Updated {edit_name}")
+                                    if edit_assessment_type != prev_atype:
+                                        change_course_assessment_type(db, c.id, edit_assessment_type)
+                                    st.success(f"Updated {edit_name} ({edit_assessment_type})")
                                     st.rerun()
-
-                        st.markdown("<hr style='margin: 8px 0; border: none; border-top: 1px solid #F1F5F9;'>", unsafe_allow_html=True)
 
         # ----------------- TAB 2: ADD COURSE -----------------
         with tab_add:
@@ -169,6 +195,7 @@ def render_courses():
                 c1, c2 = st.columns(2)
                 with c1:
                     new_name = st.text_input("Course Name *", placeholder="e.g. Python Programming")
+                    new_code = st.text_input("Course Code (optional)", placeholder="e.g. MCA231T")
                     new_credits = st.number_input("Credits *", min_value=1, max_value=10, value=4, help="Course credit weightage used for SGPA/CGPA calculation.")
                     new_cutoff = st.number_input(
                         "Attendance Cutoff % (optional)",
@@ -179,6 +206,12 @@ def render_courses():
                         help="Defaults to your subject cutoff in Settings (75%)."
                     )
                 with c2:
+                    new_assessment_type = st.selectbox(
+                        "Assessment Type *",
+                        ASSESSMENT_TYPES,
+                        index=0,
+                        help="Theory (10/25/10/50/5%), Hybrid / Lab (12.5/25/12.5/25/20/5%), or Practical (custom, 0% attendance).",
+                    )
                     new_expected = st.number_input(
                         "Total Classes Expected in Semester",
                         min_value=0,
@@ -208,6 +241,8 @@ def render_courses():
                             db,
                             name=new_name.strip(),
                             credits=new_credits,
+                            course_code=new_code.strip() or None,
+                            assessment_type=new_assessment_type,
                             total_classes_expected=new_expected if new_expected > 0 else None,
                             cutoff_pct=new_cutoff,
                             exam_date=new_exam_date

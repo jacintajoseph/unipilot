@@ -4,11 +4,16 @@ import uuid
 from typing import List, Dict, Any, Optional, Tuple
 from sqlalchemy.orm import Session
 from config import (
-    DEFAULT_GRADE_SCALE_5PT, DEFAULT_ASSESSMENT_WEIGHTS, COURSE_COLORS
+    DEFAULT_GRADE_SCALE_5PT,
+    CHRIST_MCA_GRADE_SCALE_4PT,
+    CHRIST_MCA_GRADE_SCALE_10PT,
+    DEFAULT_ASSESSMENT_WEIGHTS,
+    COURSE_COLORS,
 )
 from database.models import (
     Profile, Setting, Course, CourseAlias, Task, MarkEntry, Note, QuizAttempt, RescheduleLog,
-    DeletionHistory, ChatMessage, AttendanceActivity, AttendanceSession, FixedCommitment
+    DeletionHistory, ChatMessage, AttendanceActivity, AttendanceSession, FixedCommitment,
+    SemesterRecord,
 )
 
 # ----------------- PROFILE -----------------
@@ -46,8 +51,8 @@ def get_settings(db: Session) -> Setting:
             overall_attendance_cutoff=85.0,
             default_subject_attendance_cutoff=75.0,
             attendance_unit="hours",
-            cgpa_scale=5.0,
-            grade_table_json=json.dumps(DEFAULT_GRADE_SCALE_5PT),
+            cgpa_scale=4.0,
+            grade_table_json=json.dumps(CHRIST_MCA_GRADE_SCALE_4PT),
             assessment_weights_json=json.dumps(DEFAULT_ASSESSMENT_WEIGHTS),
             weekday_study_hours=3.0,
             weekend_study_hours=5.0,
@@ -98,14 +103,23 @@ def create_course(
     held_classes: int = 0,
     cutoff_pct: Optional[float] = None,
     exam_date: Optional[datetime.date] = None,
-    color: Optional[str] = None
+    color: Optional[str] = None,
+    course_code: Optional[str] = None,
+    assessment_type: str = "Theory",
+    assessment_config_json: Optional[str] = None,
 ) -> Course:
+    from config import DEFAULT_ASSESSMENT_TEMPLATES
     existing_count = db.query(Course).count()
     assigned_color = color or COURSE_COLORS[existing_count % len(COURSE_COLORS)]
-    
+    norm_type = assessment_type if assessment_type in DEFAULT_ASSESSMENT_TEMPLATES else "Theory"
+    cfg_json = assessment_config_json or json.dumps(DEFAULT_ASSESSMENT_TEMPLATES[norm_type])
+
     course = Course(
         name=name.strip(),
+        course_code=course_code.strip() if isinstance(course_code, str) and course_code.strip() else None,
         credits=credits,
+        assessment_type=norm_type,
+        assessment_config_json=cfg_json,
         total_classes_expected=total_classes_expected,
         attended_classes=attended_classes,
         held_classes=held_classes,
@@ -117,15 +131,17 @@ def create_course(
     db.commit()
     db.refresh(course)
 
-    # Initialize empty standard assessment components
-    components = ["CIA 1", "CIA 2", "CIA 3", "End-sem"]
-    for comp in components:
+    # Initialize empty assessment components (excluding automatic Attendance component)
+    for comp_cfg in json.loads(cfg_json):
+        if comp_cfg.get("is_attendance"):
+            continue
         mark_entry = MarkEntry(
             course_id=course.id,
-            component=comp,
-            max_marks=100.0,
+            component=comp_cfg["name"],
+            max_marks=float(comp_cfg.get("max_marks", 100.0)),
             scored_marks=None,
-            is_confirmed=False
+            is_confirmed=False,
+            status="not_entered",
         )
         db.add(mark_entry)
     db.commit()
@@ -139,6 +155,27 @@ def update_course(db: Session, course_id: int, **kwargs) -> Optional[Course]:
     for key, value in kwargs.items():
         if hasattr(course, key):
             setattr(course, key, value)
+    db.commit()
+    db.refresh(course)
+    return course
+
+
+def change_course_assessment_type(db: Session, course_id: int, new_type: str) -> Optional[Course]:
+    """Update a single course's assessment type independently and load its default component weights."""
+    from core.grades import get_course_assessment_components, normalize_assessment_type
+
+    course = get_course_by_id(db, course_id)
+    if not course:
+        return None
+    norm_type = normalize_assessment_type(new_type)
+    course.assessment_type = norm_type
+    course.assessment_config_json = json.dumps(get_course_assessment_components(norm_type, None))
+    if norm_type == "Practical":
+        course.attendance_marks_override = None
+        course.portal_attendance_pct = None
+        course.attendance_sync_source = "disabled"
+    elif getattr(course, "attendance_sync_source", None) == "disabled":
+        course.attendance_sync_source = "manual"
     db.commit()
     db.refresh(course)
     return course
@@ -1078,8 +1115,33 @@ def save_mark_entry(
     component: str,
     max_marks: float,
     scored_marks: Optional[float],
-    is_confirmed: bool
+    is_confirmed: bool,
+    status: Optional[str] = None,
 ) -> MarkEntry:
+    max_m = float(max_marks)
+    if max_m <= 0:
+        raise ValueError(f"{component}: Maximum marks must be greater than 0.")
+    if scored_marks is not None:
+        sc_m = float(scored_marks)
+        if sc_m < 0 or sc_m > max_m:
+            raise ValueError(f"{component}: Scored marks ({sc_m}) must be between 0 and {max_m}.")
+        derived_status = "confirmed" if is_confirmed else "expected"
+        derived_conf = bool(is_confirmed)
+    else:
+        sc_m = None
+        derived_status = "not_entered"
+        derived_conf = False
+
+    if status in ("not_entered", "expected", "confirmed"):
+        derived_status = status
+        if derived_status == "not_entered":
+            sc_m = None
+            derived_conf = False
+        elif derived_status == "expected":
+            derived_conf = False
+        elif derived_status == "confirmed":
+            derived_conf = True
+
     entry = db.query(MarkEntry).filter(
         MarkEntry.course_id == course_id,
         MarkEntry.component == component
@@ -1088,15 +1150,17 @@ def save_mark_entry(
         entry = MarkEntry(
             course_id=course_id,
             component=component,
-            max_marks=max_marks,
-            scored_marks=scored_marks,
-            is_confirmed=is_confirmed
+            max_marks=max_m,
+            scored_marks=sc_m,
+            is_confirmed=derived_conf,
+            status=derived_status,
         )
         db.add(entry)
     else:
-        entry.max_marks = max_marks
-        entry.scored_marks = scored_marks
-        entry.is_confirmed = is_confirmed
+        entry.max_marks = max_m
+        entry.scored_marks = sc_m
+        entry.is_confirmed = derived_conf
+        entry.status = derived_status
     db.commit()
     db.refresh(entry)
     return entry
@@ -1523,5 +1587,49 @@ def delete_attendance_session(db: Session, session_id: int) -> bool:
     db.delete(sess)
     db.commit()
     return True
+
+
+# ----------------- MULTI-SEMESTER CGPA RECORDS -----------------
+
+def get_semester_records(db: Session) -> List[SemesterRecord]:
+    """Lists all previous semester course records ordered by semester and name."""
+    return db.query(SemesterRecord).order_by(SemesterRecord.semester_number.asc(), SemesterRecord.course_name.asc()).all()
+
+
+def create_semester_record(
+    db: Session,
+    semester_number: int,
+    course_name: str,
+    credits: float,
+    grade_letter: str,
+    grade_points: float,
+    course_code: Optional[str] = None,
+) -> SemesterRecord:
+    if float(credits) <= 0:
+        raise ValueError("Credits must be greater than 0.")
+    if float(grade_points) < 0:
+        raise ValueError("Grade points cannot be negative.")
+    rec = SemesterRecord(
+        semester_number=int(semester_number),
+        course_name=course_name.strip(),
+        course_code=course_code.strip() if isinstance(course_code, str) and course_code.strip() else None,
+        credits=float(credits),
+        grade_letter=grade_letter.strip(),
+        grade_points=float(grade_points),
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    return rec
+
+
+def delete_semester_record(db: Session, record_id: int) -> bool:
+    rec = db.query(SemesterRecord).filter(SemesterRecord.id == record_id).first()
+    if not rec:
+        return False
+    db.delete(rec)
+    db.commit()
+    return True
+
 
 
